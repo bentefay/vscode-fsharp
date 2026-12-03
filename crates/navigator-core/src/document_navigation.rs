@@ -369,31 +369,36 @@ impl DocumentNavigation {
         };
         let mut metrics = local_lexical::Metrics::default();
         let mut answer =
-            local_lexical::query_with_metrics(snapshot, at, operation, token, &mut metrics)?;
-        if answer.is_none() && metrics.outcome == Some("unsupported") {
+            local_lexical::query_with_metrics(snapshot, at, operation, token, &mut metrics);
+        if matches!(&answer, Ok(None)) && metrics.outcome == Some("unsupported") {
             let started = std::time::Instant::now();
-            answer = document_bindings::query_with_metrics(
-                snapshot,
-                at,
-                operation,
-                token,
-                &mut metrics,
-            )?;
+            answer =
+                document_bindings::query_with_metrics(snapshot, at, operation, token, &mut metrics);
             // Shared extraction currently performs a separate transient parse;
             // account for it explicitly rather than hiding fallback work.
             let elapsed = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
             metrics.parse_elapsed_micros += elapsed;
             metrics.elapsed_micros += elapsed;
-            if answer.is_some() {
-                metrics.outcome = Some("exact");
-            }
+            metrics.outcome = Some(match &answer {
+                Ok(Some(_)) => "exact",
+                Ok(None) => "unsupported",
+                Err(error) if error.is::<crate::cancellation::Cancelled>() => "cancelled",
+                Err(_) => "error",
+            });
+        }
+        // The shared-summary fallback is part of this same bounded proof,
+        // including any nested nominal-owner parse. Never cache an over-budget
+        // answer; cancellation/errors still propagate after metrics recording.
+        if answer.is_ok() && metrics.elapsed_micros > 150_000 {
+            answer = Ok(None);
+            metrics.outcome = Some("time-budget");
         }
         self.parsed_bytes += metrics.parsed_bytes as u64;
         self.visited_nodes += metrics.visited_nodes as u64;
         self.parse_micros += metrics.parse_elapsed_micros;
         self.proof_micros += metrics.elapsed_micros;
         self.record_attempt(overlay, at, references, &metrics);
-        let Some(answer) = answer else {
+        let Some(answer) = answer? else {
             return Ok(None);
         };
         let has_locations = !answer.locations.is_empty();

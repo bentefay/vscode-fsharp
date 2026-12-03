@@ -121,6 +121,50 @@ pub(super) fn query_with_metrics(
     metrics.parsed_bytes += snapshot.source.len();
     metrics.visited_nodes += parsed.tokens.len();
     cancellation.check()?;
+    if let Some(operator) = parsed.lexical_operators.iter().find(|o| {
+        std::iter::once(&o.declaration)
+            .chain(o.uses.iter())
+            .any(|t| t.line == at.line && t.column <= at.character && at.character < t.end_column)
+    }) {
+        let range = |t: &crate::syntax::Token| Range {
+            start: Position {
+                line: t.line,
+                character: t.column,
+            },
+            end: Position {
+                line: t.line,
+                character: t.end_column,
+            },
+        };
+        let tokens: Vec<_> = match operation {
+            Operation::Definition => vec![&operator.declaration],
+            Operation::References {
+                include_declaration,
+            } => std::iter::once(&operator.declaration)
+                .filter(|_| include_declaration)
+                .chain(operator.uses.iter())
+                .collect(),
+        };
+        return Ok(Some(LocalAnswer {
+            locations: tokens
+                .into_iter()
+                .map(|t| Location {
+                    uri: snapshot.uri.into(),
+                    range: range(t),
+                })
+                .collect(),
+            declaration: range(&operator.declaration),
+            sole_use: None,
+            body_start: operator.visible_start,
+            body_end: operator.scope_end,
+            document_version: snapshot.version,
+            source_hash: snapshot.source_hash.into(),
+            proof_version: PROOF_VERSION,
+            parser_fingerprint: PARSER_FINGERPRINT,
+            source_bytes: snapshot.source.len(),
+            visited_nodes: parsed.tokens.len(),
+        }));
+    }
     let Some(token) = parsed.token_at(at.line, at.character) else {
         return Ok(None);
     };
@@ -263,6 +307,78 @@ mod tests {
                 uri: "file:///Main.fs".into(),
                 range: expected
             }]
+        );
+    }
+    #[test]
+    fn document_local_operator_scopes_exclude_rebindings_and_public_domains() {
+        for source in [
+            "module M\nlet (<*>) = apply\nlet result = a <*> b\n",
+            "module M\nlet combine a b =\n    let (<*>) = apply\n    let (<*>) = other\n    a <*> b\n",
+            "module M\nlet combine a b =\n    let (<*>) = apply\n    let escaped = ``op_LessMultiplyGreater``\n    a <*> b\n",
+            "module M\nlet combine a b =\n    let (<*>) = apply\n    let escaped = Other.(<*>)\n    a <*> b\n",
+        ] {
+            let parsed = crate::treesitter::parse_document(source);
+            let first = source.find("(<*>)").unwrap()+1;
+            // A later independently proved local binding is allowed, but the
+            // earlier or exported binding must not claim the closed use set.
+            assert!(!parsed.lexical_operators.iter().any(|o| o.declaration.start == first), "{source}");
+        }
+    }
+    #[test]
+    fn document_local_operator_alias_definition_and_closed_references() {
+        let source = "module M\nlet combine f x y =\n    let (<*>) = apply\n    f x <*> y\n";
+        let snapshot = Snapshot {
+            uri: "file:///Main.fs",
+            source,
+            version: 1,
+            source_hash: "test",
+        };
+        let expected = Range {
+            start: Position {
+                line: 2,
+                character: 9,
+            },
+            end: Position {
+                line: 2,
+                character: 12,
+            },
+        };
+        definition(
+            source,
+            Position {
+                line: 3,
+                character: 9,
+            },
+            expected,
+        );
+        let answer = query(
+            snapshot,
+            Position {
+                line: 3,
+                character: 9,
+            },
+            Operation::References {
+                include_declaration: true,
+            },
+            &CancellationToken::new(),
+        )
+        .unwrap()
+        .expect("closed local operator references");
+        assert_eq!(
+            answer.locations.iter().map(|l| l.range).collect::<Vec<_>>(),
+            vec![
+                expected,
+                Range {
+                    start: Position {
+                        line: 3,
+                        character: 8
+                    },
+                    end: Position {
+                        line: 3,
+                        character: 11
+                    }
+                }
+            ]
         );
     }
     #[test]

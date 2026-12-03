@@ -6230,10 +6230,20 @@ mod integration_tests {
                     &json!({"path":path,"line":line,"character":col,"version":version}),
                 )
                 .unwrap();
-            assert_ne!(
-                answer["completeness"], "exact",
-                "version{version}: {answer}"
-            );
+            if version == 8 {
+                // The nested operator shadows the module operator. Its closed
+                // lexical identity can now be proved independently.
+                assert_eq!(answer["completeness"], "exact", "{answer}");
+                assert_eq!(
+                    answer["locations"],
+                    json!([{"uri":uri(&path.to_string_lossy()),"range":{"start":{"line":5,"character":22},"end":{"line":5,"character":25}}}])
+                );
+            } else {
+                assert_ne!(
+                    answer["completeness"], "exact",
+                    "version{version}: {answer}"
+                );
+            }
         }
         ws.dispatch(
             "document/change",

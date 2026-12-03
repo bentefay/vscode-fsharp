@@ -245,6 +245,7 @@ for (const [name, source, cursor, declaration, uses] of [
   ['typed field owner', 'module M\ntype Item = { Value:int }\nlet read (item:Item) = item.Value\n', {line:2,character:28}, [1,14,1,19], null],
   ['sequential computation binder', 'module M\nlet result = maybe {\n    let! value = fetch()\n    return value\n}\n', {line:3,character:11}, [2,9,2,14], [[3,11,3,16]]],
   ['callback match body', 'module M\nlet f = call(fun value -> match 1 with | _ -> value)\n', {line:1,character:46}, [1,17,1,22], [[1,46,1,51]]],
+  ['local operator alias', 'module M\nlet combine f x y =\n    let (<*>) = apply\n    f x <*> y\n', {line:3,character:9}, [2,9,2,12], [[3,8,3,11]]],
 ]) {
   test(name + ' keeps current definition and independently closed references through dirty/restart', async t => {
     const editor = await setup(t, source);

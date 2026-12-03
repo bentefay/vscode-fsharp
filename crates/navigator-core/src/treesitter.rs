@@ -5,7 +5,7 @@ use crate::syntax::{
     Alias, AppliedAttribute, ArgumentSource, BindingTypeFact, CallArgumentContext,
     CallArgumentNameCandidate, Declaration, DeclaredParameterType, ExpressionTypeCandidate,
     ExpressionTypeRole, FactoryAtom, FunctionResultFact, FunctionReturn, Import, IntrinsicLiteral,
-    LiteralProjectionSpan, MatchBranch, MatchExpression, MemberAccess, MethodCall,
+    LexicalOperator, LiteralProjectionSpan, MatchBranch, MatchExpression, MemberAccess, MethodCall,
     MethodDeclaration, ModuleScope, OperatorBinding, ParsedFile, PatternBinding,
     PatternDeclaration, PipelineApplication, PipelineArgument, RecordExpression, RecordField,
     RecordPatternBinding, RecordType, Token, TypeAlias, TypeSource, TypeUse, UncertainSpan,
@@ -279,16 +279,26 @@ fn parse_impl_with_projection(
         .as_ref()
         .map(|p| p.text.as_str())
         .unwrap_or(source);
-    let max_growth = env_limit(
+    let configured_growth = env_limit(
         "FSHARP_NAVIGATOR_PARSE_GROWTH_MB",
         if projection.is_some() { 64 } else { 48 },
     ) * 1024
         * 1024;
+    let max_growth = if document {
+        configured_growth.min(16 * 1024 * 1024)
+    } else {
+        configured_growth
+    };
     let max_rss = env_limit("FSHARP_NAVIGATOR_PARSE_RSS_MB", 96) * 1024 * 1024;
-    let max_time = Duration::from_millis(env_limit(
+    let configured_time = env_limit(
         "FSHARP_NAVIGATOR_PARSE_MS",
         if projection.is_some() { 1500 } else { 250 },
-    ));
+    );
+    let max_time = Duration::from_millis(if document {
+        configured_time.min(100)
+    } else {
+        configured_time
+    });
     let mut checks = 0u32;
     let mut exhausted = None;
     let mut progress = |_: &tree_sitter::ParseState| {
@@ -487,6 +497,7 @@ fn parse_impl_with_projection(
         non_value_tokens: Vec::new(),
         signature_independent_formals: Vec::new(),
         lexical_computation_scopes: Vec::new(),
+        lexical_operators: Vec::new(),
         ordinary_function_formals: Vec::new(),
         call_argument_name_candidates: Vec::new(),
         function_value_heads: Vec::new(),
@@ -651,6 +662,7 @@ fn unavailable(source: &str, reason: &str) -> ParsedFile {
     ParsedFile {
         nominal_declarations: Vec::new(),
         lexical_computation_scopes: Vec::new(),
+        lexical_operators: Vec::new(),
         partial_pattern_definitions: Vec::new(),
         partial_pattern_heads: Vec::new(),
         partial_pattern_barriers: Vec::new(),
@@ -1110,6 +1122,9 @@ impl Extractor<'_> {
                 self.non_value(node);
             }
             "declaration_expression" | "value_declaration" => {
+                if let Some(operator) = self.lexical_operator(node, ctx) {
+                    self.parsed.lexical_operators.push(operator);
+                }
                 let cs = children(node);
                 let defs: Vec<_> = cs
                     .iter()
@@ -1677,6 +1692,202 @@ impl Extractor<'_> {
                 pending.extend(children(n));
             }
         }
+    }
+    fn lexical_operator(&self, node: Node<'_>, ctx: &Context) -> Option<LexicalOperator> {
+        if ctx.top || node.has_error() || self.parsed.lexical_operators.len() >= 256 {
+            return None;
+        }
+        let mut root = node;
+        while let Some(parent) = root.parent() {
+            root = parent;
+        }
+        if root.has_error() {
+            return None;
+        }
+        let continuation = node.child_by_field_name("in")?;
+        let definitions = children(node)
+            .into_iter()
+            .filter(|n| n.kind() == "function_or_value_defn")
+            .collect::<Vec<_>>();
+        if definitions.len() != 1 {
+            return None;
+        }
+        let definition = definitions[0];
+        let body = definition.child_by_field_name("body")?;
+        let prefix = &self.source[definition.start_byte()..body.start_byte()];
+        if !prefix.trim_start().starts_with("let ")
+            || prefix
+                .split_whitespace()
+                .any(|w| matches!(w, "rec" | "and" | "inline" | "mutable"))
+        {
+            return None;
+        }
+        let left = children(definition).into_iter().find(|n| {
+            matches!(
+                n.kind(),
+                "function_declaration_left" | "value_declaration_left"
+            )
+        })?;
+        let mut head = left;
+        while matches!(
+            head.kind(),
+            "value_declaration_left" | "identifier_pattern" | "long_identifier_or_op"
+        ) {
+            let cs = children(head);
+            if cs.len() != 1 {
+                return None;
+            }
+            head = cs[0];
+        }
+        let header = if head.kind() == "op_identifier" {
+            vec![head]
+        } else {
+            children(head)
+        };
+        let operator = *header.iter().find(|n| n.kind() == "op_identifier")?;
+        if header
+            .iter()
+            .any(|n| !matches!(n.kind(), "op_identifier" | "argument_patterns"))
+        {
+            return None;
+        }
+        let text = raw(operator, self.source);
+        let spelling = text.strip_prefix('(')?.strip_suffix(')')?.trim();
+        if spelling.is_empty()
+            || spelling.len() > 32
+            || !spelling.bytes().all(|b| b"!%&*+-./<=>?@^|~:".contains(&b))
+        {
+            return None;
+        }
+        // The containing ordinary function provides a signature-independent
+        // local domain. Class/member, recursive, builder and attributed forms
+        // retain their existing uncertainty.
+        let mut ancestor = node.parent();
+        let mut ordinary = false;
+        while let Some(parent) = ancestor {
+            if matches!(
+                parent.kind(),
+                "type_definition"
+                    | "type_extension"
+                    | "ce_expression"
+                    | "comp_declaration_expression"
+                    | "member_defn"
+                    | "method_or_prop_defn"
+            ) {
+                return None;
+            }
+            if parent.kind() == "function_or_value_defn"
+                && ordinary_source_function(parent, self.source)
+            {
+                ordinary = true;
+                break;
+            }
+            ancestor = parent.parent();
+        }
+        if !ordinary {
+            return None;
+        }
+        let make_token = |n: Node<'_>| -> Option<Token> {
+            let text = raw(n, self.source);
+            let shift = text.find(spelling)?;
+            let line = n.start_position().row as u32;
+            let line_start = self.source[..n.start_byte()]
+                .rfind('\n')
+                .map_or(0, |i| i + 1);
+            let column = self.source[line_start..n.start_byte() + shift]
+                .encode_utf16()
+                .count() as u32;
+            Some(Token {
+                text: spelling.into(),
+                start: n.start_byte() + shift,
+                end: n.start_byte() + shift + spelling.len(),
+                line,
+                column,
+                end_column: column + spelling.len() as u32,
+                ident: false,
+            })
+        };
+        let mut uses = Vec::new();
+        let mut pending = vec![continuation];
+        let mut remaining = 8192;
+        while let Some(n) = pending.pop() {
+            if remaining == 0
+                || uses.len() >= 1024
+                || crate::cancellation::is_cancelled()
+                || n.has_error()
+            {
+                return None;
+            }
+            remaining -= 1;
+            if matches!(
+                n.kind(),
+                "attributes"
+                    | "preproc_if"
+                    | "fsi_directive_decl"
+                    | "import_decl"
+                    | "type_definition"
+                    | "type_extension"
+                    | "quoted_expression"
+                    | "typed_quote_expression"
+                    | "untyped_quote_expression"
+            ) || n.kind().contains("quote")
+            {
+                return None;
+            }
+            if n.kind() == "identifier" && raw(n, self.source).trim_matches('`').starts_with("op_")
+            {
+                return None;
+            }
+            if matches!(n.kind(), "infix_op" | "op_identifier") {
+                let raw = raw(n, self.source);
+                let normalized = raw
+                    .strip_prefix('(')
+                    .and_then(|s| s.strip_suffix(')'))
+                    .unwrap_or(raw)
+                    .trim();
+                if normalized == spelling {
+                    if n.kind() == "op_identifier" {
+                        let mut p = n.parent();
+                        while let Some(parent) = p {
+                            if matches!(
+                                parent.kind(),
+                                "function_declaration_left"
+                                    | "value_declaration_left"
+                                    | "argument_patterns"
+                                    | "pattern_param"
+                            ) {
+                                return None;
+                            }
+                            if matches!(parent.kind(), "long_identifier" | "long_identifier_or_op")
+                                && children(parent)
+                                    .iter()
+                                    .any(|c| matches!(c.kind(), "identifier" | "long_identifier"))
+                            {
+                                return None;
+                            }
+                            if matches!(
+                                parent.kind(),
+                                "application_expression"
+                                    | "infix_expression"
+                                    | "function_or_value_defn"
+                            ) {
+                                break;
+                            }
+                            p = parent.parent();
+                        }
+                    }
+                    uses.push(make_token(n)?);
+                }
+            }
+            pending.extend(children(n));
+        }
+        uses.sort_by_key(|t| t.start);
+        Some(LexicalOperator {
+            declaration: make_token(operator)?,
+            visible_start: continuation.start_byte(),
+            scope_end: continuation.end_byte(),
+            uses,
+        })
     }
     // A single ordinary partial recognizer, not a parameterized/multicase/member form.
     fn partial_pattern_header(

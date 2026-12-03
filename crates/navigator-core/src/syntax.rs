@@ -413,6 +413,16 @@ pub struct OperatorBinding {
     pub module: String,
 }
 
+/// A local operator and its closed, syntactically classified continuation.
+/// Separate from module operator definitions, which need project visibility.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LexicalOperator {
+    pub declaration: Token,
+    pub visible_start: usize,
+    pub scope_end: usize,
+    pub uses: Vec<Token>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ParsedFile {
     #[serde(default)]
@@ -467,6 +477,8 @@ pub struct ParsedFile {
     /// not certify builder result types or remove general inference uncertainty.
     #[serde(default)]
     pub lexical_computation_scopes: Vec<[usize; 2]>,
+    #[serde(default)]
+    pub lexical_operators: Vec<LexicalOperator>,
     /// Ordinary source function formals, excluding method/constructor/AP roles.
     /// A paired signature can still correlate these unless independently tagged.
     #[serde(default)]
@@ -946,6 +958,7 @@ pub fn parse(src: &str) -> ParsedFile {
         non_value_tokens: Vec::new(),
         signature_independent_formals: Vec::new(),
         lexical_computation_scopes: Vec::new(),
+        lexical_operators: Vec::new(),
         ordinary_function_formals: Vec::new(),
         call_argument_name_candidates,
         function_value_heads: Vec::new(),

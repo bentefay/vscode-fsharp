@@ -21,6 +21,12 @@ Sequential `let!` and `use!` binders have an explicit continuation certificate.
 Their general builder/type-inference uncertainty remains intact. Parallel CE
 groups do not receive this certificate.
 
+Local operator aliases and ordinary operator functions can also carry a closed
+continuation certificate from the shared syntax summary. The collector classifies
+operator occurrences and refuses ambiguous rebindings, qualified uses, encoded
+operator identifiers and recovered syntax. Module operator definitions retain
+their separate project/signature requirements.
+
 References require an independently closed lexical domain. Public function
 formals can correspond to signature slots; ordinary same-file occurrence counts
 do not certify them. Public values, types, union cases and fields retain their
@@ -33,6 +39,9 @@ Source size, parse time, traversal work, cancellation, answer expansion and cach
 bounds remain separate guards. This is not a hard process RSS limit. Small raw
 candidate sources use the same baseline-independent parsing discipline, and
 remain explicitly incomplete.
+The shared document parse retains a 16 MiB operation-growth guard and a 100 ms
+parse budget; the combined document route rejects answers over 150 ms, including
+fallback and nested owner work. Rejected and cancelled attempts retain metrics.
 
 Provisional project contexts retain the existing exactness guard. Candidate
 inventory now includes nominal declaration heads as well as fields and values.
