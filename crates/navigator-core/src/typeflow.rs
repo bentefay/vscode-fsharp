@@ -4267,6 +4267,23 @@ impl Workspace {
             Some(self.parsed(&symbol.path)?)
         };
         let owner = loaded.as_ref().unwrap_or(parsed);
+        // A resolved nongeneric record field carries an explicit annotation in
+        // its declaration environment, just as a parameter does. Do not use a
+        // caller-local name or an unsubstituted generic field as its type.
+        if symbol.member {
+            if let Some(field) = owner
+                .record_types
+                .iter()
+                .filter(|record| record.kind == "record" && record.type_parameters.is_empty())
+                .flat_map(|record| &record.fields)
+                .find(|field| field.token == symbol.token && field.kind == "field")
+            {
+                if let (Some(name), Some(at)) = (&field.type_name, field.type_token) {
+                    return Ok(Some((symbol.path.clone(), at, name.clone())));
+                }
+            }
+            return Ok(None);
+        }
         for fact in owner
             .binding_types
             .iter()
@@ -5992,6 +6009,156 @@ mod tests {
         .unwrap();
         certify_type_names(&path, &mut ws, json!({}));
         (path, ws)
+    }
+    #[test]
+    fn nominal_nested_union_payload_from_record_field_annotation() {
+        let source = "[<RequireQualifiedAccess>]\nmodule Consumer\nopen External\nmodule Types =\n    type Leaf = { Value:int }\n    type Detail = | Ended of Leaf\n    type Finished = { Detail:Detail }\n    type State = | Finished of Finished\n    module State =\n        let read (state:State) =\n            match state with\n            | Finished item ->\n                match item.Detail with\n                | Ended payload -> payload.Value\n";
+        let (path, mut ws) = workspace(source);
+        certify_type_names(&path, &mut ws, json!({}));
+        partial_provider_inventory(&path, &mut ws);
+        for phase in 0..3 {
+            let shift = usize::from(phase == 1);
+            if phase == 1 {
+                ws.dispatch("document/change", &json!({"path":path.join("Main.fs"),"version":1,"text":format!("// unsaved shift\n{source}")})).unwrap();
+            } else if phase == 2 {
+                drop(ws);
+                ws = Workspace::open(&json!({"root":path})).unwrap();
+                certify_type_names(&path, &mut ws, json!({}));
+                partial_provider_inventory(&path, &mut ws);
+            }
+            let answer = query(&mut ws, &path, "navigation/definition", 13 + shift, 43);
+            assert_eq!(answer["completeness"], "exact", "phase={phase}: {answer}");
+            assert_eq!(
+                answer["locations"],
+                json!([{"uri":project::uri(path.join("Main.fs").to_str().unwrap()),"range":{"start":{"line":4+shift,"character":18},"end":{"line":4+shift,"character":23}}}])
+            );
+            let refs = query(&mut ws, &path, "navigation/references", 4 + shift, 18);
+            assert_eq!(refs["completeness"], "exact", "{refs}");
+            assert_eq!(
+                refs["locations"],
+                json!([{"uri":project::uri(path.join("Main.fs").to_str().unwrap()),"range":{"start":{"line":13+shift,"character":35},"end":{"line":13+shift,"character":48}}}])
+            );
+        }
+        assert_eq!(ws.index.counters.helper_starts, 0);
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn nominal_nested_payload_saved_rebind_restart_keeps_complete_field_oracle() {
+        let source="module Consumer\nopen External\nmodule Types =\n    type First = { Value:int }\n    type Second = { Value:int }\n    type Detail = | Ended of First\n    type Wrapper = { Detail:Detail }\n    let read (wrapper:Wrapper) =\n        match wrapper.Detail with\n        | Ended payload -> payload.Value\n";
+        let (path, mut ws) = workspace(source);
+        certify_type_names(&path, &mut ws, json!({}));
+        partial_provider_inventory(&path, &mut ws);
+        for phase in 0..3 {
+            if phase == 1 {
+                fs::write(
+                    path.join("Main.fs"),
+                    source.replace("Ended of First", "Ended of Second"),
+                )
+                .unwrap();
+                ws.dispatch(
+                    "workspace/filesChanged",
+                    &json!({"paths":[path.join("Main.fs")]}),
+                )
+                .unwrap();
+            } else if phase == 2 {
+                drop(ws);
+                ws = Workspace::open(&json!({"root":path})).unwrap();
+                certify_type_names(&path, &mut ws, json!({}));
+                partial_provider_inventory(&path, &mut ws);
+            }
+            let target = if phase == 0 { 3 } else { 4 };
+            let answer = query(&mut ws, &path, "navigation/definition", 9, 35);
+            assert_eq!(answer["completeness"], "exact", "{phase}: {answer}");
+            assert_eq!(
+                answer["locations"],
+                json!([{"uri":project::uri(path.join("Main.fs").to_str().unwrap()),"range":{"start":{"line":target,"character":if target==3 {19}else{20}},"end":{"line":target,"character":if target==3 {24}else{25}}}}])
+            );
+            for declaration in [3, 4] {
+                let refs = query(
+                    &mut ws,
+                    &path,
+                    "navigation/references",
+                    declaration,
+                    if declaration == 3 { 19 } else { 20 },
+                );
+                assert_eq!(refs["completeness"], "exact", "{phase}: {refs}");
+                let expected = if declaration == target {
+                    json!([{"uri":project::uri(path.join("Main.fs").to_str().unwrap()),"range":{"start":{"line":9,"character":27},"end":{"line":9,"character":40}}}])
+                } else {
+                    json!([])
+                };
+                assert_eq!(
+                    refs["locations"], expected,
+                    "{phase} declaration={declaration}"
+                );
+            }
+        }
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn nominal_nested_payload_field_annotations_keep_origin_and_unknown_guards() {
+        let prefix="module Consumer\nopen External\nmodule Types =\n    type Leaf = { Value:int }\n    type Detail = | Ended of Leaf\n    type Wrapper = { Detail:Detail }\n";
+        let read="    let read (wrapper:Wrapper) =\n        match wrapper.Detail with\n        | Ended payload -> payload.Value\n";
+        let (path, mut ws) = workspace(&format!("{prefix}{read}"));
+        certify_type_names(&path, &mut ws, json!({}));
+        partial_provider_inventory(&path, &mut ws);
+        for (version, (source, exact)) in [
+            (format!("{prefix}{read}"), true),
+            (
+                format!("{prefix}    type Detail = {{ Other:int }}\n{read}"),
+                true,
+            ),
+            (
+                format!("{prefix}    type OtherWrapper = {{ Detail:int }}\n{read}"),
+                true,
+            ),
+            (format!("{prefix}    open External\n{read}"), false),
+            (
+                format!(
+                    "{prefix}{}",
+                    read.replace("wrapper.Detail", "wrapper.Missing")
+                ),
+                false,
+            ),
+            (
+                format!("{prefix}{}", read.replace("(wrapper:Wrapper)", "wrapper")),
+                false,
+            ),
+            (
+                format!(
+                    "{}{}",
+                    prefix.replace("type Wrapper =", "type Wrapper<'T> ="),
+                    read.replace("wrapper:Wrapper", "wrapper:Wrapper<int>")
+                ),
+                false,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let line = source.lines().count() - 1;
+            let column = source.lines().last().unwrap().rfind("Value").unwrap();
+            ws.dispatch(
+                "document/change",
+                &json!({"path":path.join("Main.fs"),"version":version+1,"text":source}),
+            )
+            .unwrap();
+            let answer = query(&mut ws, &path, "navigation/definition", line, column);
+            if exact {
+                assert_eq!(answer["completeness"], "exact", "{source}: {answer}");
+                assert_eq!(
+                    answer["locations"],
+                    json!([{"uri":project::uri(path.join("Main.fs").to_str().unwrap()),"range":{"start":{"line":3,"character":18},"end":{"line":3,"character":23}}}])
+                );
+            } else {
+                assert_ne!(answer["completeness"], "exact", "{source}: {answer}");
+                assert!(answer["locations"].as_array().unwrap().is_empty());
+            }
+        }
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
     }
     #[test]
     fn nominal_local_union_payload_inside_attributed_module() {
