@@ -1,0 +1,153 @@
+# Project-specific import environments: interface proposal for review
+
+Status: proposed, not implemented or qualified. This follows the separable
+ownership/per-edge correction in `3ca1bcc`. Current union coverage remains a
+required failure. No Web driver, editor action, provider execution, source
+compilation or Cosmos mutation is part of this proposal.
+
+## Scope and format
+
+Prepare should import metadata separately for each evaluated project variant,
+using its ordered effective compiler reference paths. It must not concatenate
+different projects' reference sets into one FCS import. Existing one-shot
+metadata export is retained; Rust chooses applicable prepared facts at query
+time. No query-time helper or implicit semantic fallback is introduced.
+
+Keep the editor setting `builtinEnvironmentPath`, but let it point to a bounded
+new JSON index. Proposed shape:
+
+```json
+{
+  "schemaVersion": 1,
+  "kind": "project-import-environments",
+  "contextVersion": 1,
+  "evaluatedModel": {"path": "/generation/projects.json", "sha256": "..."},
+  "contexts": [
+    {
+      "projectPath": "/repo/P.fsproj",
+      "targetFramework": "net10.0",
+      "configuration": "Debug",
+      "environmentPath": "contexts/0000/builtins.fnmeta"
+    }
+  ]
+}
+```
+
+The exact evaluated-model byte digest binds source order, compiler arguments,
+membership/environment witnesses, reference selection, output ownership and
+edge bindings together. The project path/TFM/configuration tuple must identify
+exactly one node in that model. Missing, duplicate, mismatched or unknown rows
+refuse scoped coverage; raw discovery has no matching certified generation.
+Environment paths are relative to the generation and use the existing native
+prepared-file containment/link/input guards. The index introduces no semantic
+facts or authority independent of the model and child certificates.
+
+Propose child environment schema **4**, preserving factsVersion 2 and the
+existing reviewed producer/runtime contract, plus `importContextVersion: 1`
+and an `importContext` object containing the exact ordered requested reference
+paths and the explicit source-excluded assembly paths. Requested-name selection
+must also be recorded if it differs from the existing fixed default. Native
+schema 4 validation preserves the current exact/partial declaration inventories
+and unknownDomains rules; it must not treat a partial provider domain as absent.
+Old native readers reject the new index/schema instead of interpreting a
+project-specific child as a workspace-wide inventory. This schema choice and
+its prepared-header representation require agreement with the native worker.
+
+Every external effective path must be requested, selected with the expected
+identity, and byte-witnessed. The import cannot add unrelated project reference
+paths merely because their identities match. Existing algorithm-provided
+framework defaults remain governed by the reviewed metadata producer contract;
+they do not authorize arbitrary extra request paths. Present represented source
+images may be available to dependency binding while excluded from exported
+declarations; missing represented images remain source-owned only under the
+versioned native ownership proof. Foreign missing images are unknown/refused.
+
+Reuse within one generation is allowed only when ordered requested paths,
+their captured input bytes, source exclusions, requested names and producer
+contract inputs are identical. The helper already captures the import snapshot;
+reuse must compare that snapshot rather than a simple assembly name/version.
+The first implementation can use one process per unique import context and
+skip reuse entirely. Cross-generation reuse is not required for initial proof.
+
+## Native applicability requirements
+
+1. Resolve the requesting evaluated project/variant before consulting imported
+   inventories. There is no default-first-context behavior. A linked source
+   opened under two different project contexts must not share proof state.
+2. Validate the index/model generation binding and the selected child import
+   request against that project's actual effective references and reachable
+   source ownership. Coverage of a subset is insufficient, and a superset of
+   unrelated requests must not widen the visible declaration environment.
+3. Cache loaded environments/proofs by project context plus certified generation
+   and child identity. Existing workspace-wide `builtins_used` state cannot
+   authorize a later request in another context. Keep caches bounded and
+   cancellation/dirty/restart checks intact.
+4. When analysis moves into an F# dependency's source, use that source owner's
+   evaluated context for its imports; retain the requesting context for the
+   caller. Do not silently reuse the caller's different dependency selection.
+5. An unrepresented edge requires the exact per-edge images to be selected,
+   external and fresh in the applicable child. Missing/ambiguous provenance or
+   unsupported coverage remains unknown. Preserve the authored First.Tag /
+   later Foreign.Tag refusal regression independently of provider-domain gates.
+6. A catalog generated against an incompatible reference context must not be
+   used just because its assembly identity matches. Initial scope may retain
+   existing catalogs only where their selected dependency facts are applicable
+   to the active context; otherwise refuse catalog results. If native catalog
+   applicability cannot establish this, the same index must include per-context
+   catalog paths before complete external-definition/hover acceptance. Do not
+   hide that extension behind an environment-only pass.
+
+Native ownership: source worker owns index/schema consumption, context selection,
+proof-cache keys, source closure and regression oracles. Producer worker owns
+separate one-shot imports, selection headers, index emission, bounded phases,
+fresh-generation publication and producer controls. CLI/native format agreement
+precedes implementation. Editor settings are written only after required native
+validation succeeds; a failed context retains the last valid generation and
+reports the failing project explicitly.
+
+## Actual conflict and authored two-project regression
+
+`foreign-project-uncovered-images.json` records 16 real conflicts. All have
+different bytes. For Configuration.Abstractions, the required package image is
+`microsoft.extensions.configuration.abstractions/10.0.0/lib/net10.0/` with SHA
+`5def68e1c7d9c1fcf56153bb669e00d84c1ae17b35fb09c5a8ccf93e9b934d3e`;
+the union-selected ASP.NET Core reference image is under
+`Microsoft.AspNetCore.App.Ref/10.0.15/ref/net10.0/` with SHA
+`bea396377f71e5ad6a73209d276a2fa4c17049325767db6a86e76b9ba78a946c`.
+Their full assembly identity is the same. No identity alias is acceptable.
+
+Concrete authored control without new source compilation:
+
+- Reuse the already-built disposable 4,096-byte C.dll fixture, SHA
+  `9ac034b40be791d5eb1f331743bdb20f5bb076fa5b1fe1e5e78a9063153e42a9`,
+  at `consumer-membership-current/fixture/csharp/bin/Debug/net10.0/C.dll` in
+  the private qualification directory. It declares FixtureClass and has no
+  strong-name identity. Never mutate that seed.
+- Create private A/B copies. Use PE metadata offsets, not arbitrary byte-search
+  substitutions, to give them an authored namespace and distinct equal-length
+  TypeDef names: `C.FixtureClass` versus `C.DifferentTag`. Produce both an
+  equal-assembly-version/different-export pair and a distinct-version pair by
+  changing the Assembly metadata version only in the private copy. Verify every
+  resulting identity/name through the existing metadata reader/exporter before
+  using it. This planned fixture construction is not yet implemented or passed.
+- Give two authored project variants distinct effective paths to those images.
+  Each child inventory must positively include its own type and exclude the
+  other type. Preserve the current union-import coverage failure first. Native
+  queries in A and B must select only their applicable inventory, including
+  when the same source path is linked into both projects.
+- Reverse the index rows, point A at B's child, omit a row, duplicate a row,
+  change the project variant/model digest, change/remove an image, and repeat
+  after native restart. Each mismatch must refuse rather than choose another
+  context. Identical certified import inputs may share one child; equal
+  identities or filenames with different bytes may not.
+- Keep the real 16-pair Cosmos failure as a separate actual graph gate. After
+  scoped preparation, require every effective image of every applicable
+  consumer context, per-edge coverage, stale/dirty/restart rejection and no
+  ordinary-query helpers. Positive rows alone cannot pass this gate.
+
+The new authored fixture uses private binary metadata edits only; no build,
+restore, provider execution or source-project mutation is needed. Native
+First.Tag precedence controls remain independently authored by the source
+worker. Required aggregate, native-adapter and corpus checks follow actual
+implementation changes; unchanged suites need not be rerun while this remains
+a design proposal.
