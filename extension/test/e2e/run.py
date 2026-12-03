@@ -28,6 +28,8 @@ def main():
     assert not (code.parent/'data').exists(), 'Portable Code data directory would override isolation'
     editor_version = json.loads((code.parent/'resources/app/package.json').read_text())['version']
     manifest = json.loads(manifest_path.read_text())
+    navigation_trace = os.environ.get('FSHARP_E2E_TRACE', '0')
+    assert navigation_trace in ('0', '1'), 'FSHARP_E2E_TRACE must be 0 or 1'
     assert manifest['schemaVersion'] == 1 and manifest['cases'] and manifest['fixtures']
     fixture_ids = [f['id'] for f in manifest['fixtures']]
     assert len(fixture_ids) == len(set(fixture_ids)) and all(re.fullmatch(r'[A-Za-z0-9_-]+', x) for x in fixture_ids)
@@ -81,6 +83,7 @@ def main():
         bundled = {name: hashlib.sha256(archive.read(name)).hexdigest() for name in archive.namelist() if name.startswith('extension/bin/') and name.endswith('/fsharp-navigator')}
     report = {'schemaVersion': 1, 'manifestSuite': manifest.get('suite'), 'inputsBefore': hashes,
               'packageVersion': package['version'], 'editorVersion': editor_version, 'bundledNativeHashes': bundled, 'cases': [],
+              'navigationTraceEnabled': navigation_trace == '1',
               'route': 'Disposable packaged editor with Chromium sandbox enabled; fixture trust is explicit. No sandbox fallback. Not general platform qualification.',
               'noPreparation': 'No model, catalog, snapshot, index command, build, restore or definition-provider API calls are made by this runner.'}
     env = {k: v for k, v in os.environ.items() if not k.startswith(('VSCODE_', 'ELECTRON_')) and k != 'NODE_OPTIONS'
@@ -176,7 +179,7 @@ def main():
             assert report['installedNativeHashes'] == bundled, 'Installed native differs from immutable VSIX'
             with socket.socket() as sock: sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
             run_env = {**env, 'FSNAV_E2E_MANIFEST': str(manifest_path), 'FSNAV_E2E_ROOTS': json.dumps(roots),
-                       'FSNAV_E2E_RESULT': str(output/'host.json'), 'FSNAV_E2E_PORT': str(port), 'FSHARP_NAVIGATOR_TRACE': '0'}
+                       'FSNAV_E2E_RESULT': str(output/'host.json'), 'FSNAV_E2E_PORT': str(port), 'FSHARP_NAVIGATOR_TRACE': navigation_trace}
             if preparation_spec:
                 native_name = 'extension/bin/linux-x64/fsharp-navigator'
                 assert native_name in bundled, 'Explicit producer qualification requires the packaged Linux x64 native'

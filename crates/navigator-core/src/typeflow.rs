@@ -6997,6 +6997,7 @@ mod tests {
             "let write (log:Journal) = log.Append \"entry\"\n",
             "type Worker(log:Journal) =\n    member _.Run() = log.Append \"entry\"\n",
             "type Worker(log:Journal) =\n    member _.Run() =\n        task {\n            log.Append \"entry\"\n        }\n",
+            "type IWork =\n    abstract Run: unit -> unit\ntype Worker(log:Journal) =\n    interface IWork with\n        member _.Run() = log.Append \"entry\"\n",
         ] {
             let source = format!("{head}{tail}");
             let (path, mut ws) = workspace(&source);

@@ -72,6 +72,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
     if(scenario==='candidates-validation-held' && navigationCount>2 && held) {send(held.id,held.result);held=undefined;}
     if(scenario==='context') {result.completeness=params.projectPath?'exact':'unavailable';result.projectContextId=params.projectPath;result.locations[0].range.start.line=params.projectPath?.endsWith('A.fsproj')?1:3;}
     if((scenario==='stale' || scenario==='candidates-held' || scenario==='pending-first-held') && navigationCount===1) {held={id,result};process.stderr.write('NAVIGATION_HELD\\n');return;}
+    if(scenario==='deadline-late-exact' && navigationCount===1) {setTimeout(()=>send(id,result),3200);return;}
     if(method==='navigation/hover') {result.hover={markdown:'library text',isExternal:scenario==='external-hover'};result.ownership=scenario==='external-hover'?'external':'workspace';}
     send(id,result);return;
   }
@@ -540,6 +541,25 @@ for (const scenario of ['pending-forever', 'pending-init']) {
     assert.equal(editor.api.candidates.getChildren().length, 0);
   });
 }
+
+test('definition deadline discards a late exact response and permits a fresh retry', async t => {
+  const editor = await setup(t, 'deadline-late-exact');
+  const doc = await editor.open('Main.fs'), position = editor.position(doc, 2, 'value');
+  const started = performance.now();
+  assert.equal(await editor.providers.definition.provideDefinition(doc, position, editor.uncancelled), undefined);
+  assert.ok(performance.now() - started < 3700, 'The editor deadline bounds the pending native request');
+  assert.equal(editor.status.text, 'F#: indexing budget reached');
+  await editor.waitForOutput('NATIVE_CANCEL_RECEIVED');
+  await settle(450);
+  assert.equal(editor.api.lastResult, undefined, 'A late exact reply cannot become an observed navigation result');
+  assert.equal(editor.api.candidates.getAllCandidates().length, 0);
+  assert.equal(editor.openedUris.length, 0);
+  quiet(editor);
+  const result = await editor.providers.definition.provideDefinition(doc, position, editor.uncancelled);
+  assert.equal(result.length, 1);
+  assert.equal(editor.api.lastResult.completeness, 'exact');
+  assert.equal(editor.output.join('').match(/NAVIGATION_\d+/g).length, 2, 'Only the explicit retry starts another request');
+});
 
 test('likely tier is ordered first without hiding any collected alternatives', async t => {
   const editor=await setup(t,'candidates-tiered'),doc=await editor.open('Main.fs');

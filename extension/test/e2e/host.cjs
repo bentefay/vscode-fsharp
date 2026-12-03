@@ -19,7 +19,10 @@ exports.run = async () => {
   const roots = JSON.parse(process.env.FSNAV_E2E_ROOTS);
   const report = { schemaVersion: 1, editor: vscode.version, cases: [], errors: [], boundary: 'Packaged actual-key controlled editor test; no provider command is counted as E2E. Direct jumps are collapsed carets; native full ranges are secondary evidence. Not a startup benchmark or standalone sandbox qualification.' };
   let renderer, api, active; const listeners = [];
-  const save = () => fs.writeFile(process.env.FSNAV_E2E_RESULT, JSON.stringify(report, null, 2));
+  const save = () => {
+    if (process.env.FSHARP_NAVIGATOR_TRACE === '1') report.navigationTrace = api?.traceEvents || [];
+    return fs.writeFile(process.env.FSNAV_E2E_RESULT, JSON.stringify(report, null, 2));
+  };
   const wait = async (fn,label,ms=5000) => { const deadline=Date.now()+ms; while(Date.now()<deadline){const value=await fn();if(value)return value;await sleep(10);}throw new Error('Timeout: '+label); };
   const target = (fixture,t) => ({ uri:vscode.Uri.file(path.join(roots[fixture],t.file)).toString(),range:t.range });
   const current = () => { const e=vscode.window.activeTextEditor;return e&&norm({uri:e.document.uri,range:e.selection}); };

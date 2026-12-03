@@ -502,3 +502,12 @@ project model idle; this barrier does not initiate project loading itself. The h
 compiler/helper/decompiler launches after preparation, including a restarted
 backend. `cli/bin/run test prepared-editor-harness` exercises preparation guards
 and whole-process-tree timeout cleanup without invoking a real producer.
+
+For request/cancellation diagnosis, `FSHARP_E2E_TRACE=1` retains the packaged
+adapter's bounded, numeric timing events in `host.navigationTrace`. It is off
+by default and never changes the authored navigation expectation or the editor
+deadline. A discovery request cancelled by the three-second provider budget can
+finish without publishing `lastResult`; the five-second harness wait still
+fails that positive obligation. Use the trace to distinguish that outcome from
+a native request exceeding its own budget, and retain ready-state failures
+separately. Trace events contain no source text, paths or symbol names.

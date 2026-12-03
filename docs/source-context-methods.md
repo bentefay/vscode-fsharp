@@ -29,7 +29,8 @@ metadata project edges in both reference orders and retains the missing-F#
 control. The existing linked-source and duplicate-variant controls remain in
 normal checks. `cli/bin/run test method-applicability` checks typed formals,
 constructor-captured receivers, computation-expression bodies, wrong/unknown
-arguments, primitive shadowing, accessibility, inheritance, unsupported overloads,
+arguments and calls inside explicit interface implementations. Controls cover
+primitive shadowing, accessibility, inheritance, unsupported overloads,
 current unsaved versions, shifted target ranges, stale versions, close and restart.
 Actual project adoption and editor navigation require their separate packaged
 source gates; generic fixture success does not establish application coverage.
