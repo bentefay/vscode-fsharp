@@ -1146,12 +1146,18 @@ impl Workspace {
         for import in &imports {
             names.extend(import.name.split('.').map(str::to_owned));
         }
-        let environment = self.import_environment(path).unwrap();
         // Known assembly opens cannot contribute any of the spellings below:
         // absence is checked across every selected external declaration domain.
-        if environment.assembly_auto_opens().is_none() {
+        if self
+            .import_environment(path)
+            .unwrap()
+            .assembly_auto_opens()
+            .is_none()
+        {
+            self.record_provider_import_blocker(path, &format!("ordered source lookup of {leaf}"));
             return Ok(None);
         }
+        let environment = self.import_environment(path).unwrap();
         for name in &names {
             // Stronger than a path-specific exclusion: this initial envelope
             // admits only spellings absent from all selected external domains.
@@ -2091,6 +2097,21 @@ impl Workspace {
             }
         }
         Ok(None)
+    }
+
+    // Record only a provider uncertainty actually encountered at an import
+    // guard. Retain the first blocker and never turn missing/stale inventories
+    // into a provider diagnosis or alter the lookup's refusal semantics.
+    fn record_provider_import_blocker(&mut self, path: &str, operation: &str) {
+        if self.type_proofs.lookup_blocker.is_none()
+            && self
+                .import_environment(path)
+                .is_some_and(|env| env.has_unknown_provider_domains())
+        {
+            self.type_proofs.lookup_blocker = Some(format!(
+                "Type-provider namespace/AutoOpen exports are unknown; {operation} requires a closed import environment"
+            ));
+        }
     }
 
     fn external_type_candidates(
@@ -3705,6 +3726,7 @@ impl Workspace {
                 return Ok(false);
             }
             let Some(opens) = self.import_environment(path).unwrap().assembly_auto_opens() else {
+                self.record_provider_import_blocker(path, &format!("expression qualifier {text}"));
                 return Ok(false);
             };
             for open in opens {
@@ -7377,6 +7399,38 @@ mod tests {
         drop(ws);
         fs::remove_dir_all(path).unwrap();
     }
+    #[test]
+    fn ordered_source_provider_blocker_is_reported_for_calls_and_payload_fields() {
+        let source = "module Consumer\nopen Domain.Types\nlet empty p = State.isEmpty p\nlet read state = match state with | Active s -> s.Flag\n";
+        let data = "module Domain.Types\ntype Payload = { Flag: int }\ntype State = Active of Payload\nmodule State =\n    let isEmpty (s: Payload) = s.Flag\n";
+        let (path, mut ws) = ordered_source_fixture(source, &[("Data.fs", data)]);
+        partial_provider_inventory(&path, &mut ws);
+        for phase in 0..3 {
+            let shift = usize::from(phase == 1);
+            if phase == 1 {
+                ws.dispatch("document/change", &json!({"path":path.join("Main.fs"),"version":1,"text":format!("// dirty\n{source}")})).unwrap();
+            } else if phase == 2 {
+                drop(ws);
+                ws = Workspace::open(&json!({"root":path})).unwrap();
+                certify_type_names(&path, &mut ws, json!({}));
+                partial_provider_inventory(&path, &mut ws);
+            }
+            for (line, name) in [(2, "isEmpty"), (3, "Flag")] {
+                let col = source.lines().nth(line).unwrap().find(name).unwrap();
+                let answer = query(&mut ws, &path, "navigation/definition", line + shift, col);
+                assert_ne!(answer["completeness"], "exact", "{phase} {name}: {answer}");
+                assert!(
+                    answer["locations"].as_array().unwrap().is_empty(),
+                    "{answer}"
+                );
+                assert!(answer["reason"].as_str().unwrap_or("").contains("Type-provider namespace/AutoOpen exports are unknown"), "The first blocking import proof must not become a generic inference refusal: {phase} {name}: {answer}");
+            }
+        }
+        assert_eq!(ws.index.counters.helper_starts, 0);
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+    }
+
     #[test]
     fn ordered_source_partial_provider_inventory_cannot_authorize_any_shape() {
         let source = "module Consumer\nopen Domain.Types\nlet finish p = State.Done p\nlet empty p = State.isEmpty p\nlet read state = match state with | Active s -> s.Flag\n";
