@@ -7,6 +7,28 @@ use crate::{
 use anyhow::{bail, ensure, Result};
 use std::{borrow::Cow, collections::HashSet, ops::Deref, sync::Arc};
 
+/// A missing proof context is an incomplete navigation result. Keep this
+/// distinct from I/O, stale-buffer and malformed-request failures.
+#[derive(Debug)]
+pub(crate) struct UnavailableSourceInstance {
+    pub path: String,
+    pub ambiguous: bool,
+}
+impl std::fmt::Display for UnavailableSourceInstance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.ambiguous {
+            write!(
+                f,
+                "Select a project context for linked source {}",
+                self.path
+            )
+        } else {
+            write!(f, "No applicable project context for source {}", self.path)
+        }
+    }
+}
+impl std::error::Error for UnavailableSourceInstance {}
+
 #[derive(Clone, Debug)]
 pub struct SourceContext(Arc<SourceContextData>);
 #[derive(Debug)]

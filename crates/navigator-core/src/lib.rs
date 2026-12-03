@@ -527,7 +527,11 @@ impl Workspace {
                 };
             }
             if self.ambiguous_instance(path) {
-                bail!("Select a project context for linked source {path}");
+                return Err(context::UnavailableSourceInstance {
+                    path: path.into(),
+                    ambiguous: true,
+                }
+                .into());
             }
         }
         if let Some(overlay) = self.overlays.get(path) {
@@ -1312,12 +1316,16 @@ impl Workspace {
                     unavailable["snapshot"] = json!(self.epoch);
                     self.attach_indexing_hint(method, &mut unavailable);
                     Ok(unavailable)
-                } else if answer
-                    .as_ref()
-                    .err()
-                    .is_some_and(|e| e.is::<background::Pending>())
-                {
-                    let reason = if self.background.phase == "limited" {
+                } else if answer.as_ref().err().is_some_and(|e| {
+                    e.is::<background::Pending>() || e.is::<context::UnavailableSourceInstance>()
+                }) {
+                    let reason = if let Some(context) = answer
+                        .as_ref()
+                        .err()
+                        .and_then(|e| e.downcast_ref::<context::UnavailableSourceInstance>())
+                    {
+                        context.to_string()
+                    } else if self.background.phase == "limited" {
                         format!(
                             "Background preparation stopped: {}",
                             self.background
@@ -1641,7 +1649,11 @@ impl Workspace {
                     }
                     instances.push((candidate, context));
                 } else if modules.contains(&candidate) {
-                    bail!("Export requires an unambiguous referenced-project context: {candidate}");
+                    return Err(context::UnavailableSourceInstance {
+                        path: candidate,
+                        ambiguous: true,
+                    }
+                    .into());
                 }
             }
             let exports = self.index.exported_in(module, name, &instances)?;
@@ -2449,6 +2461,18 @@ impl Workspace {
                 method == "navigation/hover",
                 "Select a project context for this linked source file",
             ));
+        }
+        if self.mode == Mode::Indexed && self.active_project.is_none() {
+            // Document-only proofs ran before project selection. A remaining
+            // contextual query outside the model cannot borrow a same-spelled
+            // declaration from another compilation or parse saved bytes instead
+            // of its acknowledged overlay.
+            self.request_definition_can_progress = false;
+            return Err(context::UnavailableSourceInstance {
+                path,
+                ambiguous: false,
+            }
+            .into());
         }
         self.ensure_path(&path)?;
         let semantic_snapshot = format!("{}:semantic:{}", self.model_hash, self.semantic_revision);
@@ -3553,6 +3577,58 @@ mod integration_tests {
         assert!(ws.document_update_trace().is_none());
         assert_eq!(ws.index.counters.helper_starts, 0);
         drop(ws);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn document_outside_project_context_is_labelled_incomplete_and_keeps_stale_errors() {
+        let (root, initial) = fixture();
+        drop(initial);
+        let path = root.join("Outside.fs");
+        let mut source = "module Outside\nlet value = Unknown.member\n".to_owned();
+        for n in 0..400 {
+            source.push_str(&format!("let item{n} input = input\n"));
+        }
+        fs::write(&path, &source).unwrap();
+        for _ in 0..2 {
+            let mut ws = Workspace::open(&json!({"root":root})).unwrap();
+            ws.ensure_model().unwrap();
+            let _rss = treesitter::TestRss::new(256 * 1024 * 1024, 257 * 1024 * 1024);
+            for version in 1..=2 {
+                let text = format!("{}{source}", "\n".repeat(version - 1));
+                ws.dispatch(
+                    if version == 1 {
+                        "document/open"
+                    } else {
+                        "document/change"
+                    },
+                    &json!({"path":path,"version":version,"text":text}),
+                )
+                .unwrap();
+                for operation in ["navigation/definition", "navigation/references"] {
+                    let answer = ws
+                        .dispatch(
+                            operation,
+                            &json!({"path":path,"version":version,"line":version,"character":20}),
+                        )
+                        .expect("missing context must not produce a request error");
+                    assert_ne!(answer["completeness"], "exact", "{answer}");
+                    assert!(
+                        answer["reason"]
+                            .as_str()
+                            .is_some_and(|reason| reason.contains("project context")),
+                        "{answer}"
+                    );
+                }
+            }
+            assert!(ws
+                .dispatch(
+                    "navigation/definition",
+                    &json!({"path":path,"version":1,"line":2,"character":20})
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("Stale query"));
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

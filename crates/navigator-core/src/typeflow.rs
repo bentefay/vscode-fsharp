@@ -5435,6 +5435,59 @@ mod tests {
         certify_type_environment(path, ws, names, json!({}));
     }
     #[test]
+    fn document_linked_nominal_owner_requires_a_selected_project_instance() {
+        for owners in [vec!["A"], vec!["B"], vec!["A", "B"]] {
+            let (path, mut ws) =
+                workspace("module Consumer\nlet useTag (x: global.Imported.Tag) = x\n");
+            let shared = path.join("Shared.fs");
+            fs::write(&shared, "module Imported\n#if FIRST\ntype Tag = First of int\n#else\ntype Tag = Second of int\n#endif\n").unwrap();
+            for name in ["A", "B"] {
+                fs::write(
+                    path.join(format!("{name}.fsproj")),
+                    "<Project><ItemGroup><Compile Include=\"Shared.fs\"/></ItemGroup></Project>",
+                )
+                .unwrap();
+            }
+            let references = owners
+                .iter()
+                .map(|name| format!("<ProjectReference Include=\"{name}.fsproj\"/>"))
+                .collect::<String>();
+            fs::write(path.join("Main.fsproj"), format!("<Project><ItemGroup>{references}<Compile Include=\"Main.fs\"/></ItemGroup></Project>")).unwrap();
+            certify_type_names(&path, &mut ws, json!({}));
+            for project in &mut ws.model.projects {
+                project.compiler_args = vec!["--target:library".into()];
+                if project.path.ends_with("/A.fsproj") {
+                    project.compiler_args.push("--define:FIRST".into());
+                }
+            }
+            let result = ws.dispatch(
+                "navigation/definition",
+                &json!({"path":path.join("Main.fs"),"line":1,"character":31}),
+            );
+            let answer = result.unwrap_or_else(|error| panic!("{owners:?}: missing project instance must be labelled incomplete, not a request error: {error}"));
+            if owners.len() == 1 {
+                let line = if owners[0] == "A" { 2 } else { 4 };
+                assert_eq!(answer["completeness"], "exact", "{owners:?}: {answer}");
+                assert_eq!(
+                    answer["locations"],
+                    json!([{"uri":project::uri(shared.to_str().unwrap()),"range":{"start":{"line":line,"character":5},"end":{"line":line,"character":8}}}])
+                );
+            } else {
+                assert_ne!(answer["completeness"], "exact", "{answer}");
+                assert!(
+                    answer["reason"]
+                        .as_str()
+                        .is_some_and(|reason| reason.contains("project context")),
+                    "{answer}"
+                );
+                let references = ws.dispatch("navigation/references", &json!({"path":path.join("Main.fs"),"line":1,"character":31,"includeDeclaration":true})).expect("an ambiguous reference domain is incomplete, not a request error");
+                assert_ne!(references["completeness"], "exact", "{references}");
+            }
+            drop(ws);
+            fs::remove_dir_all(path).unwrap();
+        }
+    }
+    #[test]
     fn document_crossfile_nominal_heads_share_the_declaration_namespace() {
         let declarations = "module Imported\ntype RecordHead = { Value:int }\ntype UnionHead = UnionHead of int\ntype EnumHead = | Zero = 0 | One = 1\ntype ClassHead() = class end\ntype InterfaceHead = abstract Get: unit -> int\ntype GenericHead<'a> = GenericHead of 'a\ntype AliasHead = RecordHead\n";
         let cases = [
