@@ -2547,11 +2547,20 @@ impl Extractor<'_> {
             node = cs[0];
         }
     }
-    fn branch_tail_source(&self, mut node: Node<'_>) -> Option<TypeSource> {
+    fn branch_tail_source(&self, node: Node<'_>) -> Option<TypeSource> {
+        self.branch_tail_source_inner(node, 0, &mut 8192)
+    }
+    fn branch_tail_source_inner(
+        &self,
+        mut node: Node<'_>,
+        depth: usize,
+        remaining: &mut usize,
+    ) -> Option<TypeSource> {
         loop {
-            if crate::cancellation::is_cancelled() {
+            if depth >= 64 || *remaining == 0 || crate::cancellation::is_cancelled() {
                 return None;
             }
+            *remaining -= 1;
             if node.has_error() || self.intersects_literal_island(node) {
                 return None;
             }
@@ -2560,6 +2569,44 @@ impl Extractor<'_> {
                 "paren_expression" if cs.len() == 1 => node = cs[0],
                 "sequential_expression" => node = *cs.last()?,
                 "declaration_expression" => node = node.child_by_field_name("in")?,
+                "match_expression" => {
+                    if raw(node, self.source).trim_start().starts_with("match!") {
+                        return None;
+                    }
+                    let groups = cs
+                        .iter()
+                        .filter(|n| n.kind() == "rules")
+                        .collect::<Vec<_>>();
+                    if groups.len() != 1 {
+                        return None;
+                    }
+                    let mut common = None;
+                    let mut representative = None;
+                    for rule in method_children(*groups[0]) {
+                        if rule.kind() != "rule" || rule.child_by_field_name("pattern").is_none() {
+                            return None;
+                        }
+                        let tail = self.branch_tail_source_inner(
+                            rule.child_by_field_name("block")?,
+                            depth + 1,
+                            remaining,
+                        )?;
+                        let token = match tail {
+                            TypeSource::Alias { token }
+                            | TypeSource::Record {
+                                copy: Some(token), ..
+                            } => token,
+                            _ => return None,
+                        };
+                        let declaration = self.parsed.local_binding(token)?;
+                        if declaration.top_level || common.is_some_and(|d| d != declaration.token) {
+                            return None;
+                        }
+                        common = Some(declaration.token);
+                        representative = Some(token);
+                    }
+                    return representative.map(|token| TypeSource::Alias { token });
+                }
                 _ => return self.expression_type_source(node),
             }
         }

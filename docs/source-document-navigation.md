@@ -29,6 +29,10 @@ Explicit anonymous-record annotations retain their field ranges and binding
 identity. Match results can retain a source owner when every branch is an alias
 or record copy of the same proven local declaration. Unknown or differently bound
 branch tails prevent that fact; matching variable spelling is insufficient.
+Nested matches use the same bounded branch rule. Recursive module/namespace
+uncertainty remains a barrier for module values, while the document route can
+discharge that specific barrier for independently scoped local binders and
+explicit anonymous-record annotations.
 
 Local operator aliases and ordinary operator functions can also carry a closed
 continuation certificate from the shared syntax summary. The collector classifies

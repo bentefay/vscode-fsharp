@@ -10,8 +10,11 @@ use crate::{
     syntax::{Declaration, ParsedFile, TypeSource},
 };
 
-fn binding(parsed: &ParsedFile, token: usize) -> Option<&Declaration> {
+fn binding(parsed: &ParsedFile, token: usize, allow_module_values: bool) -> Option<&Declaration> {
     let declaration = parsed.local_binding(token)?;
+    if declaration.top_level && !allow_module_values {
+        return None;
+    }
     // Module values can be replaced by a later open, nominal constructor or
     // pattern binding. Locals have precedence over the imported environment.
     if declaration.top_level
@@ -27,6 +30,7 @@ fn record_member_target(
     snapshot: Snapshot<'_>,
     parsed: &ParsedFile,
     token: usize,
+    allow_module_values: bool,
     cancellation: &CancellationToken,
     metrics: &mut Metrics,
 ) -> anyhow::Result<Option<usize>> {
@@ -50,7 +54,7 @@ fn record_member_target(
     };
     let mut fact = member.source.as_ref();
     if fact.is_none() {
-        let Some(receiver) = binding(parsed, member.receiver) else {
+        let Some(receiver) = binding(parsed, member.receiver, allow_module_values) else {
             return Ok(None);
         };
         if let Some(field) = anonymous_field(receiver) {
@@ -66,7 +70,7 @@ fn record_member_target(
         cancellation.check()?;
         match fact {
             Some(TypeSource::Alias { token }) => {
-                let Some(receiver) = binding(parsed, *token) else {
+                let Some(receiver) = binding(parsed, *token, allow_module_values) else {
                     return Ok(None);
                 };
                 if let Some(field) = anonymous_field(receiver) {
@@ -186,8 +190,26 @@ pub(super) fn query_with_metrics(
     let Some(token) = parsed.token_at(at.line, at.character) else {
         return Ok(None);
     };
+    let allow_module_values = !parsed
+        .uncertain
+        .iter()
+        .any(|s| s.reason == "Recursive modules need forward scope analysis");
+    if !allow_module_values {
+        // Recursive containers affect module lookup, not the identity of a
+        // formal or local binder. Never use this discharge for module values.
+        parsed
+            .uncertain
+            .retain(|s| s.reason != "Recursive modules need forward scope analysis");
+    }
     let member = if operation == Operation::Definition {
-        record_member_target(snapshot, &parsed, token, cancellation, metrics)?
+        record_member_target(
+            snapshot,
+            &parsed,
+            token,
+            allow_module_values,
+            cancellation,
+            metrics,
+        )?
     } else {
         None
     };
@@ -210,7 +232,7 @@ pub(super) fn query_with_metrics(
             accessibility: "public".into(),
         };
         &member_declaration
-    } else if let Some(declaration) = binding(&parsed, token) {
+    } else if let Some(declaration) = binding(&parsed, token, allow_module_values) {
         declaration
     } else {
         return Ok(None);
@@ -242,7 +264,7 @@ pub(super) fn query_with_metrics(
                 if parsed.possible_named_argument(i) {
                     return Ok(None);
                 }
-                if binding(&parsed, i).is_some_and(|d| d.token == target)
+                if binding(&parsed, i, allow_module_values).is_some_and(|d| d.token == target)
                     && (include_declaration || i != target)
                 {
                     result.push(i);
@@ -326,6 +348,47 @@ mod tests {
                 range: expected
             }]
         );
+    }
+    #[test]
+    fn document_nested_match_record_owner_requires_uniform_branches() {
+        definition("module M\ntype State = { Value:int }\nlet read choice =\n    let seed:State = { Value=0 }\n    let result =\n        match choice with\n        | First -> seed\n        | Second value ->\n            match value with\n            | Third -> { seed with Value=1 }\n            | Fourth -> seed\n    result.Value\n", Position { line:11,character:11 }, Range { start: Position { line:1,character:15 }, end: Position { line:1,character:20 } });
+    }
+    #[test]
+    fn document_recursive_module_keeps_lexical_annotation_proof() {
+        definition(
+            "module rec M\nlet read (options: {| Enabled:bool; Count:int |}) = options.Enabled\n",
+            Position {
+                line: 1,
+                character: 60,
+            },
+            Range {
+                start: Position {
+                    line: 1,
+                    character: 22,
+                },
+                end: Position {
+                    line: 1,
+                    character: 29,
+                },
+            },
+        );
+        let source = "module rec M\nlet value = 1\nlet result = value\n";
+        assert!(query(
+            Snapshot {
+                uri: "file:///Main.fs",
+                source,
+                version: 1,
+                source_hash: "test"
+            },
+            Position {
+                line: 2,
+                character: 13
+            },
+            Operation::Definition,
+            &CancellationToken::new()
+        )
+        .unwrap()
+        .is_none());
     }
     #[test]
     fn document_match_owner_requires_every_branch_to_share_a_binding() {

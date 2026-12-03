@@ -248,6 +248,8 @@ for (const [name, source, cursor, declaration, uses] of [
   ['local operator alias', 'module M\nlet combine f x y =\n    let (<*>) = apply\n    f x <*> y\n', {line:3,character:9}, [2,9,2,12], [[3,8,3,11]]],
   ['anonymous record annotation', 'module M\nlet read (options: {| Enabled:bool; Count:int |}) = options.Enabled\n', {line:1,character:60}, [1,22,1,29], null],
   ['global namespace callback', 'namespace global\nmodule Helpers =\n    let run input = call (fun value -> value)\n', {line:2,character:39}, [2,30,2,35], [[2,39,2,44]]],
+  ['recursive module lexical annotation', 'module rec M\nlet read (options: {| Enabled:bool; Count:int |}) = options.Enabled\n', {line:1,character:60}, [1,22,1,29], null],
+  ['nested match record owner', 'module M\ntype State = { Value:int }\nlet read choice =\n    let seed:State = { Value=0 }\n    let result =\n        match choice with\n        | First -> seed\n        | Second value ->\n            match value with\n            | Third -> { seed with Value=1 }\n            | Fourth -> seed\n    result.Value\n', {line:11,character:11}, [1,15,1,20], null],
 ]) {
   test(name + ' keeps current definition and independently closed references through dirty/restart', async t => {
     const editor = await setup(t, source);
