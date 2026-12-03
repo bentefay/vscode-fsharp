@@ -104,6 +104,20 @@ pub struct ModuleScope {
     pub name: String,
     pub start: usize,
     pub end: usize,
+    /// A namespace can receive other source/assembly contributions; its source
+    /// extent is not a closed module export boundary. Missing legacy evidence
+    /// must remain unknown rather than silently acquiring module semantics.
+    #[serde(default)]
+    pub kind: ScopeKind,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ScopeKind {
+    #[default]
+    Unknown,
+    Module,
+    Namespace,
+    Type,
 }
 /// Attribute spelling is syntax evidence, not the identity of a Core attribute.
 /// Resolution must try the `Attribute` suffix before the original spelling,

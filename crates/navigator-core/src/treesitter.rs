@@ -1226,6 +1226,11 @@ impl Extractor<'_> {
                     name: full.clone(),
                     start: node.start_byte(),
                     end: node.end_byte(),
+                    kind: if node.kind() == "namespace" {
+                        crate::syntax::ScopeKind::Namespace
+                    } else {
+                        crate::syntax::ScopeKind::Module
+                    },
                 });
                 let next = Context {
                     module: full,
@@ -1531,6 +1536,7 @@ impl Extractor<'_> {
                                 name: full,
                                 start: node.start_byte(),
                                 end: ctx.end,
+                                kind: crate::syntax::ScopeKind::Type,
                             });
                         }
                     } else if !matches!(
@@ -5828,6 +5834,30 @@ fn is_type_node(k: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nominal_scope_kind_distinguishes_open_namespaces_and_closed_modules() {
+        let p=parse("namespace Consumer.Types\ntype Payload = { Flag:bool }\nnamespace Consumer\nmodule Local =\n    type State = Ready\n");
+        for (name, kind) in [
+            ("Consumer.Types", crate::syntax::ScopeKind::Namespace),
+            ("Consumer", crate::syntax::ScopeKind::Namespace),
+            ("Consumer.Local", crate::syntax::ScopeKind::Module),
+        ] {
+            let scope = p.modules.iter().find(|m| m.name == name).unwrap();
+            assert_eq!(scope.kind, kind);
+            let persisted: ModuleScope =
+                serde_json::from_value(serde_json::to_value(scope).unwrap()).unwrap();
+            assert_eq!(persisted.kind, kind);
+        }
+        assert!(p
+            .owned_types
+            .iter()
+            .all(|m| m.kind == crate::syntax::ScopeKind::Type));
+        let legacy: ModuleScope = serde_json::from_value(
+            serde_json::json!({"name":"Consumer.Types","start":0,"end":100}),
+        )
+        .unwrap();
+        assert_eq!(legacy.kind, crate::syntax::ScopeKind::Unknown);
+    }
     #[test]
     fn serializer_shape_preserves_declarations_and_scopes_within_work_limit() {
         let mut source = String::from("module Wire\n");

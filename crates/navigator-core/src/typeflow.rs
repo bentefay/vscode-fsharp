@@ -506,6 +506,7 @@ impl Workspace {
                         name: String::new(),
                         start: 0,
                         end: usize::MAX,
+                        kind: crate::syntax::ScopeKind::Unknown,
                     },
                     false,
                 ));
@@ -519,6 +520,7 @@ impl Workspace {
                         name: String::new(),
                         start: 0,
                         end: usize::MAX,
+                        kind: crate::syntax::ScopeKind::Unknown,
                     },
                     false,
                 ));
@@ -1539,6 +1541,9 @@ impl Workspace {
         let [module] = modules.as_slice() else {
             return Ok(None);
         };
+        if module.kind != crate::syntax::ScopeKind::Module {
+            return Ok(None);
+        }
         if !(module.start <= case.scope_start
             && case.scope_start < module.end
             && module.end <= offset)
@@ -6326,6 +6331,35 @@ mod tests {
             );
         }
         assert_eq!(ws.index.counters.helper_starts, 0);
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn nominal_namespace_open_does_not_capture_closed_module_exports() {
+        let source="namespace Consumer.Types\ntype Payload = { Flag:bool }\ntype State = | Running of Payload\nnamespace Consumer\nopen Types\ntype Reader =\n    static member Read(state:Types.State) =\n        match state with\n        | Running item -> item.Flag\n";
+        let (path, mut ws) = workspace(source);
+        certify_type_names(&path, &mut ws, json!({}));
+        partial_provider_inventory(&path, &mut ws);
+        for phase in 0..3 {
+            let shift = usize::from(phase == 1);
+            if phase == 1 {
+                ws.dispatch("document/change",&json!({"path":path.join("Main.fs"),"version":1,"text":format!("// dirty\n{source}")})).unwrap();
+            }
+            if phase == 2 {
+                drop(ws);
+                ws = Workspace::open(&json!({"root":path})).unwrap();
+                certify_type_names(&path, &mut ws, json!({}));
+                partial_provider_inventory(&path, &mut ws);
+            }
+            for col in [10, 31] {
+                let answer = query(&mut ws, &path, "navigation/definition", 8 + shift, col);
+                assert_ne!(
+                    answer["completeness"], "exact",
+                    "Open namespace contributions remain unknown: {phase}: {answer}"
+                );
+                assert!(answer["locations"].as_array().unwrap().is_empty());
+            }
+        }
         drop(ws);
         fs::remove_dir_all(path).unwrap();
     }
