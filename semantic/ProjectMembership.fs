@@ -9,6 +9,16 @@ open System.Security.Cryptography
 open System.Collections.Generic
 
 module ProjectMembership =
+    // Reviewed current Playwright target: the ResolveAssemblyReferences hook
+    // only adds Content/private packaging items and its platform property.
+    // The chmod task is hooked only to output/publish copying, outside the
+    // pinned SDK's Compile closure. Require its exact bytes AND observed
+    // exclusion of that target; arbitrary tasks remain unsupported.
+    let private reviewedContentTarget (sdkRoot:string) (file:string) isolated (executedTargets:string array option) =
+        NixProfile.selected sdkRoot && Path.GetFileName(file)="Microsoft.Playwright.targets" &&
+        isolated &&
+        (executedTargets |> Option.exists(fun targets -> not(targets |> Array.exists(fun target -> target.Equals("PlaywrightChmodExecutables",StringComparison.OrdinalIgnoreCase))))) &&
+        (Fingerprints.file file).sha256="5d2e092d501c1b4eeaff141eb69e12809f8235290ee7ad0269044cbfb40ddafc"
     // Official workload manifest targets are part of the pinned SDK install,
     // outside sdk/<version>; their actual imported bytes remain hashed.
     let trustedSdkInput (sdkRoot:string) (file:string) =
@@ -78,11 +88,20 @@ module ProjectMembership =
 
     /// Exact evaluated order is not proof of future item membership. Capture
     /// literal wildcard domains; unknown custom rules refuse persistent reuse.
-    let analyze (projectPath:string) (sdkRoot:string) (nugetRoot:string) defaultCompile environmentCertified (importPatterns:string array) (actualImports:string array) (initialInputs:string array) =
+    let analyze (projectPath:string) (sdkRoot:string) (nugetRoot:string) defaultCompile environmentCertified (importPatterns:string array) (actualImports:string array) (initialInputs:string array) (executedTargets:string array option) =
         let projectDir=Path.GetDirectoryName projectPath
         let inputs=HashSet<string>(initialInputs,Paths.comparer)
         let seen=HashSet<string>(Paths.comparer)
         let importedXml=HashSet<string>(actualImports,Paths.comparer)
+        // Packaging state must not flow into a custom source/flag expression.
+        // The pinned SDK's ordinary content pipeline is reviewed separately;
+        // every other consumer of these item/property names prevents reuse.
+        let isolatedContentState =
+            Array.append initialInputs actualImports |> Array.distinct |> Array.forall(fun file ->
+                trustedSdkInput sdkRoot file || not(File.Exists file) ||
+                reviewedContentTarget sdkRoot file true executedTargets ||
+                not([".fsproj";".csproj";".props";".targets"] |> List.contains(Path.GetExtension(file).ToLowerInvariant())) ||
+                not(Regex.IsMatch(File.ReadAllText file,"(?i)@\\(\\s*(?:Content|_Playwright[A-Za-z_]*)\\b|\\$\\(\\s*PlaywrightPlatform\\b")))
         let pending=Queue<string>(initialInputs)
         let domains=HashSet<string*bool*string>()
         let diagnostics=ResizeArray<string>()
@@ -119,6 +138,8 @@ module ProjectMembership =
                         let targets=document.Descendants() |> Seq.filter(fun e -> e.Name.LocalName="Target") |> Seq.toArray
                         let neutral=HashSet<XElement>()
                         if nugetRoot<>"" && Paths.within nugetRoot file then
+                            if reviewedContentTarget sdkRoot file isolatedContentState executedTargets then
+                                for element in document.Descendants() do neutral.Add element |> ignore
                             let names=targets |> Array.map(fun e -> let a=e.Attribute(XName.Get "Name") in if isNull a then "" else a.Value) |> Set.ofArray
                             let dependenciesKnown (e:XElement)=
                                 let a=e.Attribute(XName.Get "DependsOnTargets")

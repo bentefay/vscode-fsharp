@@ -116,7 +116,10 @@ module Evaluation =
         }
         let inputs = Array.concat [ [|path|]; EvaluationEnvironment.existenceProbes traces; EvaluationEnvironment.imports traces; imports |> Array.map(Paths.absolute dir); if assets="" then [||] else [|Paths.absolute dir assets|]; ambient dir |> Seq.toArray ] |> Array.distinct
         let environmentCertificate,toolInputs,environmentNotes=EvaluationEnvironment.certify environmentStart (property "MSBuildToolsPath" evaluated) inputs traces
-        let membership,reusable,membershipNotes,inputs=ProjectMembership.analyze path (property "MSBuildToolsPath" evaluated) (property "NuGetPackageRoot" evaluated) ((property "EnableDefaultCompileItems" evaluated).Equals("true",StringComparison.OrdinalIgnoreCase)) (environmentNotes.Length=0) (EvaluationEnvironment.importPatterns traces) (EvaluationEnvironment.imports traces) inputs
+        let executedTargets=if traces |> Array.forall(fun trace -> Json.tryProp "executedTargets" trace |> Option.exists(fun value -> value.ValueKind=JsonValueKind.Array)) then
+                                Some(traces |> Array.collect(fun trace -> Json.array "executedTargets" trace |> Array.map(fun value -> value.GetString())) |> Array.distinct)
+                            else None
+        let membership,reusable,membershipNotes,inputs=ProjectMembership.analyze path (property "MSBuildToolsPath" evaluated) (property "NuGetPackageRoot" evaluated) ((property "EnableDefaultCompileItems" evaluated).Equals("true",StringComparison.OrdinalIgnoreCase)) (environmentNotes.Length=0) (EvaluationEnvironment.importPatterns traces) (EvaluationEnvironment.imports traces) inputs executedTargets
         let inputs=Array.append inputs toolInputs |> Array.distinct
         // Response files and compiled scripts (#load) can add sources without
         // changing the evaluated command line or its explicitly listed files.

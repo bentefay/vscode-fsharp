@@ -8,6 +8,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Reflection;
 
 // Runs only inside explicit MSBuild preparation. No environment values or
 // messages are serialized: the caller hashes selected inherited values.
@@ -24,6 +25,7 @@ public sealed class ConsumptionLogger : ILogger {
     readonly ConcurrentDictionary<string,XDocument> xml = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string,bool> globalization = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string,string> loadedFileHashes = new(StringComparer.Ordinal);
+    readonly ConcurrentDictionary<string,bool> executedTargets = new(StringComparer.OrdinalIgnoreCase);
     int evaluations, environmentReads, missingReads, globalizationObservationCount;
     [DllImport("libc", EntryPoint="setlocale")]
     static extern IntPtr QueryLocale(int category, IntPtr locale);
@@ -77,6 +79,17 @@ public sealed class ConsumptionLogger : ILogger {
         return result;
     });
     string? Expand(string expression, string definingFile, Dictionary<string,string> values) {
+        const string tools32 = "$([MSBuild]::GetToolsDirectory32())";
+        if(expression.Contains(tools32, StringComparison.Ordinal)) {
+            // One reviewed zero-argument intrinsic. Invoke the same loaded
+            // MSBuild implementation, not an assumed installation layout or
+            // an arbitrary property-function evaluator. Its bytes and selected
+            // host are independently witnessed by the environment certificate.
+            var build=AppDomain.CurrentDomain.GetAssemblies().SingleOrDefault(a=>a.GetName().Name=="Microsoft.Build");
+            var method=build?.GetType("Microsoft.Build.Evaluation.IntrinsicFunctions")?.GetMethod("GetToolsDirectory32",BindingFlags.Public|BindingFlags.Static,Type.EmptyTypes);
+            if(method?.Invoke(null,null) is not string directory || !Path.IsPathRooted(directory)) return null;
+            expression=expression.Replace(tools32,directory,StringComparison.Ordinal);
+        }
         var result = Regex.Replace(expression, @"\$\(([A-Za-z_][A-Za-z0-9_-]*)\)", match => {
             var name=match.Groups[1].Value;
             if(name.Equals("MSBuildThisFile",StringComparison.OrdinalIgnoreCase)) return Path.GetFileName(definingFile);
@@ -124,6 +137,10 @@ public sealed class ConsumptionLogger : ILogger {
         detailed.IncludeEvaluationPropertiesAndItems();
         ObserveGlobalization();
         source.AnyEventRaised += (_, ev) => {
+            if(ev is TargetStartedEventArgs target) {
+                if(executedTargets.Count>=4096) problems["Executed-target observation limit exceeded"]=true;
+                else executedTargets[target.TargetName]=true;
+            }
             if(ev is PropertyInitialValueSetEventArgs initial) Values(ev)[initial.PropertyName]=initial.PropertyValue;
             if(ev is PropertyReassignmentEventArgs reassigned) Values(ev)[reassigned.PropertyName]=reassigned.NewValue;
             if(ev is ProjectEvaluationStartedEventArgs started) {
@@ -172,6 +189,7 @@ public sealed class ConsumptionLogger : ILogger {
             importPatterns = patterns.Keys.Order(StringComparer.Ordinal).ToArray(),
             existenceProbes = probes.Keys.Order(StringComparer.Ordinal).ToArray(),
             diagnostics = problems.Keys.Order(StringComparer.Ordinal).ToArray(),
+            executedTargets = executedTargets.Keys.Order(StringComparer.Ordinal).ToArray(),
             globalizationObservations = globalization.Keys.Order(StringComparer.Ordinal).Select(value=>JsonSerializer.Deserialize<JsonElement>(value)).ToArray(),
             globalizationObservationCount,
             loadedFileHashes = loadedFileHashes.OrderBy(entry=>entry.Key,StringComparer.Ordinal).Select(entry=>new{path=entry.Key,sha256=entry.Value}).ToArray(),
