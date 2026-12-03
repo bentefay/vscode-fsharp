@@ -8,6 +8,7 @@
     <NuGetAudit>false</NuGetAudit>
   </PropertyGroup>
   <ItemGroup>
+    <EmbeddedResource Include="profiles/nix-sdk404-linux-x64.json" LogicalName="FSharpNavigator.Semantic.NixSdk404Profile.json" />
     <!-- The repository pins its SDK. Reuse that exact compiler service rather
          than downloading a second independently versioned compiler. -->
     <Reference Include="FSharp.Core"><HintPath>$(MSBuildToolsPath)/FSharp/FSharp.Core.dll</HintPath></Reference>
@@ -20,6 +21,7 @@
   <ItemGroup>
     <Compile Include="Common.fs" />
     <Compile Include="ProjectMembership.fs" />
+    <Compile Include="NixProfile.fs" />
     <Compile Include="GlobalizationProfile.fs" />
     <Compile Include="EvaluationEnvironment.fs" />
     <Compile Include="Evaluation.fs" />

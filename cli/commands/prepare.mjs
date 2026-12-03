@@ -6,13 +6,23 @@ import { exec, root } from '../lib/process.mjs';
 const absolute = file => path.resolve(process.env.FN_INVOCATION_CWD || root, file);
 // Early workflow check; Rust independently enforces this semantic policy before
 // accepting facts. Provenance is not authentication of an untrusted producer.
-function requireMetadataContract(artifact) {
+let nixMetadataProfile;
+async function requireMetadataContract(artifact) {
   const producer = artifact.producer;
+  nixMetadataProfile ||= JSON.parse(await readFile(path.join(root, 'semantic/profiles/nix-sdk404-linux-x64.json'), 'utf8'));
+  const profile = nixMetadataProfile;
+  const nix = producer?.runtime === `.NET ${profile.runtimeVersion}` && producer.runtimeProfile === profile.profile
+    && producer.compilerProfile?.assemblyIdentity === profile.compilerProfile.assemblyIdentity
+    && producer.compilerProfile?.informationalVersion === profile.compilerProfile.informationalVersion
+    && producer.implementationHashes?.some(row => row.role === 'fcs' && row.sha256 === profile.compilerProfile.sha256)
+    && producer.runtimeImplementationHashes?.length === profile.files.length
+    && profile.files.every(expected => producer.runtimeImplementationHashes.filter(row => row.path === expected.path && row.sha256 === expected.sha256).length === 1);
+  const legacy = producer?.runtime === '.NET 10.0.11'
+    && producer.compilerProfile?.assemblyIdentity === 'FSharp.Compiler.Service, Version=43.12.400.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a'
+    && producer.compilerProfile?.informationalVersion === '43.12.400-servicing.26379.115+14fbf8d5271c98133561eb55185fdb05b286f578';
   const components = { declarations: 2, typeNames: 1, scopeNames: 1, termNames: 1, xmlDocumentation: 2, xmlSelection: 1, callables: 1 };
   if (artifact.schemaVersion !== 2 || artifact.metadataCertificateVersion !== 1 || producer?.contract !== 'fsharp-navigator.binary-facts' || producer.algorithmId !== 'binary-facts-v2'
-      || producer.runtime !== '.NET 10.0.11'
-      || producer.compilerProfile?.assemblyIdentity !== 'FSharp.Compiler.Service, Version=43.12.400.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a'
-      || producer.compilerProfile?.informationalVersion !== '43.12.400-servicing.26379.115+14fbf8d5271c98133561eb55185fdb05b286f578'
+      || !(legacy || nix)
       || Object.entries(components).some(([key,value]) => producer.componentVersions?.[key] !== value)
       || Object.keys(producer.componentVersions || {}).length !== Object.keys(components).length
       || !Array.isArray(producer.implementationHashes) || producer.implementationHashes.length !== 2
@@ -101,7 +111,7 @@ async function exportCatalog(helper, model, selected, timeout, metrics, filename
       const outputPath = path.join(shardDirectory, `${String(shards.length).padStart(4, '0')}.json`);
       const response = await request(helper, 'metadata/export', { assemblyPaths: assemblies.slice(first, first + batchSize), referencePaths: availableReferences, outputPath }, timeout, metrics);
       if (response.completeness !== 'exact' || response.factsVersion !== 2 || response.outputPath !== outputPath) throw new Error('Helper did not confirm the streamed catalog shard.');
-      const currentProducer = requireMetadataContract(response);
+      const currentProducer = await requireMetadataContract(response);
       if (producer && JSON.stringify(producer) !== JSON.stringify(currentProducer)) throw new Error('Metadata producer changed between catalog batches.');
       producer = currentProducer;
       for (const input of response.inputHashes || []) {
@@ -131,7 +141,7 @@ async function exportEnvironment(helper, model, timeout, metrics, filename) {
   }
   const environment = await request(helper, 'metadata/environment', { referencePaths: existing, workspaceAssemblyPaths: [...owned] }, timeout, metrics);
   if (environment.completeness !== 'exact' || environment.factsVersion !== 2 || environment.typeNameInventory !== 'all-external-type-declarations' || environment.scopeNameInventory !== 'all-external-namespace-and-module-declarations' || environment.termNameInventory !== 'all-external-expression-bindings') throw new Error('Helper did not certify the complete selected import environment.');
-  requireMetadataContract(environment);
+  await requireMetadataContract(environment);
   await writeJson(filename, environment);
   return environment;
 }
@@ -145,7 +155,7 @@ async function exportSharedExperiment(helper, model, selected, timeout, metrics,
   if (assemblies.some(file => owned.has(path.resolve(file)) || !existing.includes(file))) throw new Error('Shared-context catalog targets must be selected external references.');
   const outputDirectory = path.join(output, 'binary-generation');
   const result = await request(helper, 'metadata/prepare-experimental', { referencePaths: existing, workspaceAssemblyPaths: [...owned], assemblyPaths: assemblies, outputDirectory, maxWorkingSetMb: memoryMb, timeoutMilliseconds: timeout }, timeout + 1000, metrics);
-  requireMetadataContract(result);
+  await requireMetadataContract(result);
   if (result.kind !== 'experimental-shared-binary-preparation' || result.completeness !== 'exact' || result.importCount !== 1 || result.sourceProjectChecks !== 0 || result.outputDirectory !== outputDirectory) throw new Error('Shared-context helper did not confirm a complete binary-only generation.');
   return result;
 }
@@ -233,7 +243,7 @@ export class PrepareCommand extends ProjectOptions {
   sharedMemoryMb = Option.String('--shared-context-max-mb', '512');
   async execute() {
     if (this.backend && !this.nativeIndex) throw new Error('--backend requires --native-index.');
-    if (process.env.FN_DEVENV === '1') console.error('The committed Nix toolchain has no validated reusable-preparation profile. The helper checks the actual SDK, loader and locale inputs; unsupported contexts cannot generate editor settings. See nix/README.md.');
+    if (process.env.FN_DEVENV === '1') console.error('Nix preparation validates the pinned implementation, loader and locale witnesses. Unsupported project or reference contexts cannot generate editor settings. See nix/README.md.');
     const output = absolute(this.output);
     if (this.sharedContext && (!Number.isSafeInteger(Number(this.sharedMemoryMb)) || Number(this.sharedMemoryMb) < 32 || Number(this.sharedMemoryMb) > 4096)) throw new Error('--shared-context-max-mb must be an integer from 32 to 4096.');
     // Every mode uses a fresh generation. An ordinary JSON preparation failure

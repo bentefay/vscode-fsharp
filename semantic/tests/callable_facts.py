@@ -4,7 +4,7 @@
 This is preparation/oracle evidence, not native inference or performance proof.
 """
 import hashlib,json,pathlib,subprocess,tempfile
-from smoke import ROOT,DOTNET,ENV,HELPER,project,run,request
+from smoke import ROOT,DOTNET,ENV,HELPER,project,run,request,selected_sdk
 
 def main():
  root=pathlib.Path(tempfile.mkdtemp(prefix='callable-facts-',dir=ROOT/'.cache'))
@@ -18,7 +18,7 @@ module Transform =
     let tupleInput (x,y) = x
 '''
  (root/'Library.fs').write_text(source);p=root/'Library.fsproj';project(p,'<Compile Include="Library.fs"/>');run('build',p,'--nologo','-v:q','-m:1','-nodeReuse:false')
- dll=root/'bin/Debug/net10.0/Library.dll';core=DOTNET.parent/'sdk/10.0.400/FSharp/FSharp.Core.dll'
+ dll=root/'bin/Debug/net10.0/Library.dll';core=selected_sdk()/'FSharp/FSharp.Core.dll'
  catalog=root/'catalog.json';request('metadata/export',{'assemblyPaths':[str(dll),str(core)],'outputPath':str(catalog)})
  symbols=json.loads(catalog.read_text())['symbols']
  def row(name):return next(s for s in symbols if s['fullName']==name)

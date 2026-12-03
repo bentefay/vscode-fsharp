@@ -31,7 +31,7 @@ def main():
     assert '10.0.400' in actual['stdout'] and 'Microsoft.NETCore.App 10.0.11' in actual['stdout']
     assert 'task-local verified tools' in actual['stdout']
     simulated=run('Simulated FN_DEVENV diagnostic with task-local tools; not Nix',['cli/bin/run','doctor'],{'FN_DEVENV':'1'})
-    assert 'Reusable semantic preparation is unsupported on this patched toolchain' in simulated['stderr']
+    assert 'A version check alone does not qualify a project' in simulated['stderr']
     assert 'SDK 10.0.404/runtime 10.0.15' in simulated['stderr']
     fixture=json.loads((args.fixture/'manifest.json').read_text())['programs']['positive']
     override=out/'unsupported-locale-path';override.mkdir()
@@ -39,7 +39,7 @@ def main():
     rejected=run('Actual helper refuses unsupported locale; diagnostic flag cannot bypass certificate',[
         'cli/bin/run','prepare','--root',fixture['root'],'--out',target,'--helper',args.helper.resolve(),
         '--metrics',out/'unsupported-helper-metrics.json'],{'FN_DEVENV':'1','LOCPATH':str(override)},expected=1)
-    assert 'committed Nix toolchain has no validated reusable-preparation profile' in rejected['stderr']
+    assert 'Nix preparation validates the pinned implementation' in rejected['stderr']
     assert 'LOCPATH' in rejected['stdout']+rejected['stderr'],rejected
     if 'Uncertified ambient/property condition' in rejected['stdout']:
         assert rejected['stdout'].index('LOCPATH') < rejected['stdout'].index('Uncertified ambient/property condition')

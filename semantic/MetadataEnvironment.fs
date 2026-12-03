@@ -126,7 +126,7 @@ module MetadataEnvironment =
                 let rec walk (entity:FSharpEntity) =
                     visited <- visited+1
                     if visited>1000000 then failwith "Declaration inventory limit exceeded"
-                    if entity.IsProvided || entity.IsUnresolved then failwith "Provided or unresolved environment declaration"
+                    if entity.IsProvided || entity.IsUnresolved then failwith $"Provided or unresolved environment declaration: {file}: {entity.DisplayName} (provided={entity.IsProvided}, unresolved={entity.IsUnresolved})"
                     let name=entity.DisplayName
                     // Imported FCS signatures usually flatten namespace nodes.
                     // Every namespace prefix is nevertheless an exported scope.

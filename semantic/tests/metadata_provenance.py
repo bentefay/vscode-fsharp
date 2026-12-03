@@ -6,7 +6,7 @@ retained artifacts; neither this producer test nor a digest authenticates an
 untrusted producer implementation.
 """
 import hashlib,json,pathlib,shutil,subprocess,tempfile
-from smoke import ROOT,DOTNET,ENV,HELPER,project,run
+from smoke import ROOT,DOTNET,ENV,HELPER,project,run,selected_sdk,selected_framework_references
 
 def main():
  root=pathlib.Path(tempfile.mkdtemp(prefix='metadata-provenance-',dir=ROOT/'.cache'))
@@ -20,7 +20,7 @@ def main():
  (root/'Library.fs').write_text('namespace Provenance\n/// Binary declaration comment.\nmodule Library =\n    /// Preserves an ordinary value.\n    let keep (value:int) = value\n')
  project(root/'Library.fsproj','<Compile Include="Library.fs"/>');run('build',root/'Library.fsproj','--nologo','-v:q','-m:1','-nodeReuse:false')
  assembly=root/'bin/Debug/net10.0/Library.dll'
- refs=sorted(map(str,(DOTNET.parent/'packs/Microsoft.NETCore.App.Ref/10.0.11/ref/net10.0').glob('*.dll')))+[str(DOTNET.parent/'sdk/10.0.400/FSharp/FSharp.Core.dll'),str(assembly)]
+ refs=selected_framework_references()+[str(selected_sdk()/'FSharp/FSharp.Core.dll'),str(assembly)]
  catalog=root/'catalog.json';response=invoke('metadata/export',{'assemblyPaths':[str(assembly)],'referencePaths':refs,'outputPath':str(catalog)})
  environment=invoke('metadata/environment',{'referencePaths':refs});(root/'environment.json').write_text(json.dumps(environment,separators=(',',':'))+'\n')
  dual_root=root/'dual';dual_root.mkdir()

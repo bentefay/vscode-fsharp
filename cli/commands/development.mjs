@@ -13,7 +13,7 @@ export async function doctor() {
   await exec(dotnet, ['--version']);
   await exec(dotnet, ['--list-runtimes']);
   console.log(`Environment: ${process.env.FN_DEVENV === '1' ? 'pinned Nix/devenv' : 'task-local verified tools'}; indexed mode does not start FCS.`);
-  if (process.env.FN_DEVENV === '1') console.error('Nix pins SDK 10.0.404/runtime 10.0.15 for development. Reusable semantic preparation is unsupported on this patched toolchain until its SDK/runtime and loader/locale profiles are validated. See nix/README.md.');
+  if (process.env.FN_DEVENV === '1') console.error('Nix pins SDK 10.0.404/runtime 10.0.15. Explicit preparation requires the pinned implementation, loader and locale witnesses plus a supported project/reference graph. A version check alone does not qualify a project. See nix/README.md.');
 }
 export async function build() {
   await exec('cargo',['build','--release','--locked']);
@@ -94,6 +94,25 @@ export class TestCommand extends Command {
   async execute(){
     if(this.layer==='installer') { await exec('node',['--test','scripts/isolated-install.test.mjs']); return; }
     if(this.layer==='preparation') { await exec('node',['--test','scripts/prepare-context.test.mjs']); return; }
+    if(this.layer==='nix-profile') {
+      if (!process.env.FSHARP_CONTEXT_OUTPUT) throw new Error('FSHARP_CONTEXT_OUTPUT is required for isolated Nix profile controls.');
+      await exec('python3', ['scripts/dependency-age.py', '--cached']);
+      await exec('python3', ['semantic/tests/nix_profile.py'], { timeout: 300000 });
+      return;
+    }
+    if(this.layer==='metadata-profile') {
+      await exec('python3', ['scripts/dependency-age.py', '--cached']);
+      await mkdir(path.join(root, 'test-results/recovery'), { recursive: true });
+      for (const name of ['metadata_types', 'metadata_provenance', 'xml_selection', 'callable_facts']) {
+        await exec('python3', [`semantic/tests/${name}.py`], { timeout: 180000 });
+      }
+      return;
+    }
+    if(this.layer==='nix-elf') {
+      await exec(process.env.FSHARP_NAVIGATOR_DOTNET || 'dotnet', ['fsi', '--exec',
+        'semantic/tests/nix_elf.fsx', path.join(root, 'semantic/bin/Release/net10.0/FSharpNavigator.Semantic.dll')]);
+      return;
+    }
     if(this.layer==='project-evaluation') {
       if (!process.env.FSHARP_CONTEXT_OUTPUT) throw new Error('FSHARP_CONTEXT_OUTPUT is required for the explicit disposable producer qualification.');
       await exec('python3', ['scripts/dependency-age.py', '--cached']);
@@ -105,6 +124,7 @@ export class TestCommand extends Command {
       await exec('python3', ['evaluation/context_navigation.py', '--root', process.env.FSHARP_CONTEXT_ROOT,
         '--binary', process.env.FSHARP_BACKEND_PATH || path.join(root, 'target/release/fsharp-navigator'),
         '--output', process.env.FSHARP_CONTEXT_OUTPUT,
+        ...(process.env.FSHARP_CONTEXT_MANIFEST ? ['--manifest', process.env.FSHARP_CONTEXT_MANIFEST] : []),
         ...(process.env.FSHARP_CONTEXT_SETTINGS ? ['--settings', process.env.FSHARP_CONTEXT_SETTINGS] : [])], { timeout: 300000 });
       return;
     }

@@ -108,7 +108,7 @@ module EvaluationEnvironment =
         let globalization,globalizationFiles,globalizationNotes=GlobalizationProfile.certify ambient sdkRoot traces
         diagnostics.AddRange globalizationNotes
         if not(Path.IsPathRooted(Processes.dotnet())) then names.Add "PATH" |> ignore
-        if Path.GetFileName(sdkRoot.TrimEnd(Path.DirectorySeparatorChar))<>"10.0.400" then diagnostics.Add "Observed environment contract currently requires the tested .NET SDK10.0.400"
+        if Path.GetFileName(sdkRoot.TrimEnd(Path.DirectorySeparatorChar))<>"10.0.400" && not(NixProfile.selected sdkRoot) then diagnostics.Add "Observed environment contract requires a qualified SDK implementation profile"
         for name in ["MSBUILDADDITIONALSDKRESOLVERSFOLDER";"MSBUILD_NUGET_PATH";"MSBUILDENABLEALLPROPERTYFUNCTIONS"] do
             match ambient.TryGetValue name with
             | true,value when value<>"" -> diagnostics.Add($"Custom resolver/property-function environment is unsupported: {name}")

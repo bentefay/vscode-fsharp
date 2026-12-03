@@ -54,10 +54,13 @@ module ProjectMembership =
         let attribute (e:XElement) name=let value=e.Attribute(XName.Get name) in if isNull value then "" else value.Value
         let safeExpression (text:string) =
             let rest=Regex.Replace(text,"\\$\\(\\[System\\.String\\]::Copy\\('[^']*'\\)\\.IndexOf\\('[^']*'\\)\\)","")
+            // Compatibility warnings compare only the already selected TFM to
+            // literal TFMs; no filesystem or arbitrary property-function reads.
+            let rest=Regex.Replace(rest,"""\$\(\[MSBuild\]::IsTargetFrameworkCompatible\('\$\(TargetFramework\)',\s*'net[a-z0-9.]*'\)\)""","")
             not(rest.Contains("$([")) && not(Regex.IsMatch(rest,"\\)\\s*\\.\\s*[A-Za-z_]\\w*\\s*\\(")) &&
             (Regex.Matches(rest,"\\$\\([A-Za-z_]\\w*\\.([A-Za-z_]\\w*)\\(") |> Seq.cast<Match> |> Seq.forall(fun m -> ["Replace";"ToLowerInvariant"] |> List.contains m.Groups[1].Value))
         let item name=List.contains name ["Analyzer";"EditorConfigFiles";"AdditionalFiles";"CompilerVisibleProperty";"EmbeddedResourceWithResxExtension";"_ObsoleteAnalyzerJson"] || Regex.IsMatch(name,"^_Microsoft_Extensions_[A-Za-z_]+Analyzer$")
-        let property (name:string)=name.StartsWith("_GlobalAnalyzerConfig",StringComparison.Ordinal) || List.contains name ["EffectiveCodeAnalysisTreatWarningsAsErrors";"_SupportedPlatformList"]
+        let property (name:string)=name.StartsWith("_GlobalAnalyzerConfig",StringComparison.Ordinal) || List.contains name ["EffectiveCodeAnalysisTreatWarningsAsErrors";"_SupportedPlatformList";"InterceptorsPreviewNamespaces";"_Microsoft_Extensions_Configuration_Binder_Compatible_TargetFramework"]
         let rec node (e:XElement) =
             let safeValues=(e.Attributes() |> Seq.forall(fun a -> safeExpression a.Value)) && safeExpression e.Value
             safeValues &&
@@ -120,7 +123,11 @@ module ProjectMembership =
                             let dependenciesKnown (e:XElement)=
                                 let a=e.Attribute(XName.Get "DependsOnTargets")
                                 isNull a || a.Value.Split(';',StringSplitOptions.RemoveEmptyEntries) |> Array.forall names.Contains
-                            if targets |> Array.forall(fun e -> analyzerNeutral e && dependenciesKnown e) then
+                            let entryTargetsKnown =
+                                ["InitialTargets";"DefaultTargets"] |> List.forall(fun name ->
+                                    let a=document.Root.Attribute(XName.Get name)
+                                    isNull a || a.Value.Split(';',StringSplitOptions.RemoveEmptyEntries) |> Array.forall names.Contains)
+                            if entryTargetsKnown && (targets |> Array.forall(fun e -> analyzerNeutral e && dependenciesKnown e)) then
                                 for e in targets do for nested in e.DescendantsAndSelf() do neutral.Add nested |> ignore
                                 for e in document.Root.Elements() do
                                     if e.Name.LocalName<>"Target" && analyzerNeutral e then for nested in e.DescendantsAndSelf() do neutral.Add nested |> ignore

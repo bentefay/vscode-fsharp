@@ -12,6 +12,16 @@ use std::{
 };
 
 pub const PROFILE: &str = "linux-x64-dotnet10-icu-v1";
+pub const NIX_PROFILE: &str = "linux-x64-nix-sdk404-icu78-v1";
+pub fn nix_profile() -> &'static Value {
+    static MANIFEST: OnceLock<Value> = OnceLock::new();
+    MANIFEST.get_or_init(|| {
+        serde_json::from_str(include_str!(
+            "../../../semantic/profiles/nix-sdk404-linux-x64.json"
+        ))
+        .expect("embedded Nix profile")
+    })
+}
 type Snapshot = Vec<(PathBuf, String)>;
 static VERIFIED: OnceLock<Mutex<HashMap<String, Snapshot>>> = OnceLock::new();
 
@@ -183,10 +193,15 @@ fn validate_inner(value: &Value, generation: &mut crate::validation::Generation)
         cfg!(all(target_os = "linux", target_arch = "x86_64")),
         "Observed globalization profile supports Linux x64 only"
     );
+    let nix = text(value, "profile")? == NIX_PROFILE;
+    let profile = nix_profile();
     ensure!(
-        text(value, "profile")? == PROFILE
-            && text(value, "runtimeVersion")? == "10.0.11"
-            && text(value, "loaderVersion")? == "2.41",
+        (nix && value["runtimeVersion"] == profile["runtimeVersion"]
+            && value["loaderVersion"] == profile["loaderVersion"]
+            && value["sdkRoot"] == profile["sdkRoot"])
+            || (text(value, "profile")? == PROFILE
+                && text(value, "runtimeVersion")? == "10.0.11"
+                && text(value, "loaderVersion")? == "2.41"),
         "Unsupported observed globalization profile/runtime"
     );
     ensure!(
@@ -207,6 +222,38 @@ fn validate_inner(value: &Value, generation: &mut crate::validation::Generation)
     let files = array(value, "files")?;
     let directories = array(value, "selectionDirectories")?;
     let links = array(value, "pathLinks")?;
+    if nix {
+        // These are reviewed implementation bytes, not just an asserted version.
+        // The ordinary file/directory/link checks below still validate live state.
+        for expected in array(profile, "files")? {
+            ensure!(
+                files.iter().any(|row| row == expected),
+                "Nix profile implementation witness is missing or unreviewed: {}",
+                text(expected, "path")?
+            );
+        }
+        ensure!(
+            files
+                .iter()
+                .any(|row| row["path"] == profile["loaderCache"] && row["sha256"] == "missing"),
+            "Nix profile requires its absent patched-loader cache witness"
+        );
+        for file in array(profile, "files")?.iter().chain(
+            files
+                .iter()
+                .filter(|row| row["path"] == profile["loaderCache"]),
+        ) {
+            for ancestor in Path::new(text(file, "path")?).ancestors() {
+                ensure!(
+                    links
+                        .iter()
+                        .any(|row| row["path"].as_str() == ancestor.to_str()),
+                    "Nix profile lacks path-selection provenance: {}",
+                    ancestor.display()
+                );
+            }
+        }
+    }
     ensure!(
         !files.is_empty()
             && files.len() <= 4096
@@ -369,6 +416,19 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::time::{SystemTime, UNIX_EPOCH};
+    #[test]
+    fn nix_version_strings_alone_do_not_authorize_a_profile() {
+        let mut cert = fixture();
+        let profile = nix_profile();
+        cert["profile"] = profile["profile"].clone();
+        cert["runtimeVersion"] = profile["runtimeVersion"].clone();
+        cert["loaderVersion"] = profile["loaderVersion"].clone();
+        cert["sdkRoot"] = profile["sdkRoot"].clone();
+        assert!(validate(&cert)
+            .unwrap_err()
+            .to_string()
+            .contains("implementation witness"));
+    }
     fn isolated() -> (PathBuf, Value) {
         let root = std::env::temp_dir().join(format!(
             "fn-globalization-test-{}-{}",

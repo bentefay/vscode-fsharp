@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Actual XML resolver priority witnesses plus retained native replay fixtures."""
 import hashlib,json,os,pathlib,shutil,subprocess,tempfile
-from smoke import ROOT,DOTNET,ENV,HELPER,project,run
+from smoke import ROOT,DOTNET,ENV,HELPER,project,run,selected_sdk,selected_framework_references
 
 def main():
  root=pathlib.Path(tempfile.mkdtemp(prefix='xml-selection-',dir=ROOT/'.cache'))
  build=root/'build';build.mkdir();(build/'Library.fs').write_text('namespace Witness\nmodule Library =\n    let value = 1\n')
  project(build/'Library.fsproj','<Compile Include="Library.fs"/>');run('build',build/'Library.fsproj','--nologo','-v:q','-m:1','-nodeReuse:false')
- binary=build/'bin/Debug/net10.0/Library.dll';core=DOTNET.parent/'sdk/10.0.400/FSharp/FSharp.Core.dll'
- refs=sorted(map(str,(DOTNET.parent/'packs/Microsoft.NETCore.App.Ref/10.0.11/ref/net10.0').glob('*.dll')))+[str(core)]
+ binary=build/'bin/Debug/net10.0/Library.dll';core=selected_sdk()/'FSharp/FSharp.Core.dll'
+ refs=selected_framework_references()+[str(core)]
  def invoke(assembly,out):
   p=subprocess.run([str(DOTNET),str(HELPER),'--once'],env=ENV,input=json.dumps({'id':1,'method':'metadata/export','params':{'assemblyPaths':[str(assembly)],'referencePaths':refs,'outputPath':str(out)}})+'\n',text=True,capture_output=True,timeout=45)
   assert p.returncode==0,p.stderr

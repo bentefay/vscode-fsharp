@@ -23,6 +23,7 @@ module GlobalizationProfile =
         "MSBUILDDISABLEFEATURESFROMVERSION";"MsBuildSkipEagerWildCardEvaluationRegexes"
         "MSBUILDUSECASESENSITIVEITEMNAMES";"MSBUILDIGNORETREATASLOCALPROPERTY";"MSBUILDIGNOREEMPTYIMPORTS"
         "MsBuildForceEvaluateAsFullFramework";"MSBUILD_SDKREFERENCE_PROPERTY_EXPANSION_MODE"
+        "LOCALE_ARCHIVE_2_27"
     |]
 
     let private unsupported = selectors |> Array.skip 7
@@ -65,7 +66,7 @@ module GlobalizationProfile =
     // ELF64 DT_RPATH/DT_RUNPATH can add search directories even when all LD_*
     // overrides are absent. Read only bounded headers/string tables, not a
     // complete native library (ICU data alone is tens of megabytes).
-    let private elfSearchPaths path =
+    let private elfSearchPaths allowEmpty path =
         use stream=File.OpenRead path
         use reader=new BinaryReader(stream,utf8,true)
         let read offset length =
@@ -104,7 +105,10 @@ module GlobalizationProfile =
                 let ending=Array.IndexOf(strings,0uy,int index)
                 if ending<0 then failwith "Unterminated ELF search path"
                 let value=utf8.GetString(strings,int index,ending-int index)
-                value.Split(':') |> Array.map(fun part ->
+                // glibc decompose_rpath ignores a wholly empty DT_RUNPATH.
+                // An empty component in a nonempty path still means cwd and
+                // remains unsupported. Nix's pinned ICU data ELF has the former.
+                if allowEmpty && value="" then [||] else value.Split(':') |> Array.map(fun part ->
                     if part="" then failwith "Current-directory ELF search path is unsupported"
                     let expanded=part.Replace("${ORIGIN}",Path.GetDirectoryName path).Replace("$ORIGIN",Path.GetDirectoryName path)
                     if expanded.Contains('$') || not(Path.IsPathRooted expanded) then failwith "Dynamic ELF search path is unsupported"
@@ -115,6 +119,10 @@ module GlobalizationProfile =
         let inputs=HashSet<string>(Paths.comparer)
         let fail message=diagnostics.Add message
         try
+            let nix=NixProfile.selected sdkRoot
+            let sdkVersion=if nix then NixProfile.text "sdkVersion" else "10.0.400"
+            let runtimeVersion=if nix then NixProfile.text "runtimeVersion" else "10.0.11"
+            let loaderVersion=if nix then NixProfile.text "loaderVersion" else "2.41"
             if not(OperatingSystem.IsLinux()) || RuntimeInformation.ProcessArchitecture<>Architecture.X64 || not BitConverter.IsLittleEndian then
                 failwith "Globalization profile requires tested Linux x64"
             // The MSBuild property map is case-insensitive; POSIX getenv is
@@ -126,8 +134,12 @@ module GlobalizationProfile =
                 | _ -> ()
             for name in unsupported do
                 match ambient.TryGetValue name with
-                | true,value when value<>"" -> fail $"Unsupported startup selector: {name}"
+                | true,value when value<>"" && not(nix && name="LOCALE_ARCHIVE" && value=NixProfile.text "localeArchive") -> fail $"Unsupported startup selector: {name}"
                 | _ -> ()
+            if nix then
+                match ambient.TryGetValue "LOCALE_ARCHIVE" with
+                | true,value when value=NixProfile.text "localeArchive" -> ()
+                | _ -> fail "Nix profile requires its witnessed locale archive selector"
             if diagnostics.Count>0 then failwith "Startup override profile is unsupported"
             let observations=traces |> Array.collect(Json.array "globalizationObservations")
             if observations.Length=0 || traces |> Array.exists(fun t -> Json.integer "globalizationObservationCount" 0 t<3 || (Json.array "globalizationObservations" t).Length=0) then
@@ -145,13 +157,14 @@ module GlobalizationProfile =
             // bootstrap states need an explicit locale-data dependency profile.
             let libcMessages=Json.str "libcMessagesLocale" "" first
             if libcMessages<>"C" && libcMessages<>"POSIX" then failwith "Non-default libc locale bootstrap requires a supported locale-data profile"
-            if Json.str "runtimeVersion" "" first<>"10.0.11" || Path.GetFileName(sdkRoot.TrimEnd(Path.DirectorySeparatorChar))<>"10.0.400" then
-                failwith "Globalization profile requires tested SDK10.0.400/runtime10.0.11"
+            if Json.str "runtimeVersion" "" first<>runtimeVersion || Path.GetFileName(sdkRoot.TrimEnd(Path.DirectorySeparatorChar))<>sdkVersion then
+                failwith $"Globalization profile requires tested SDK{sdkVersion}/runtime{runtimeVersion}"
             let sdkRoot=(Paths.canonical sdkRoot).TrimEnd(Path.DirectorySeparatorChar)
             let installation=Path.GetDirectoryName(Path.GetDirectoryName sdkRoot)
             let runtime=(Paths.canonical(Json.str "runtimeDirectory" "" first)).TrimEnd(Path.DirectorySeparatorChar)
-            if runtime<>Paths.canonical(Path.Combine(installation,"shared/Microsoft.NETCore.App/10.0.11")) then failwith "Unexpected runtime selection root"
+            if runtime<>Paths.canonical(Path.Combine(installation,"shared/Microsoft.NETCore.App",runtimeVersion)) then failwith "Unexpected runtime selection root"
             let loaded=observations |> Array.collect(fun o -> Json.array "loadedFiles" o |> Array.map(fun p -> Paths.canonical(p.GetString()))) |> Array.distinct
+            if nix then NixProfile.requireRuntimeImplementations (Set.ofArray loaded)
             // The pinned CoreCLR intercepts libSystem.Globalization.Native
             // P/Invokes via its statically linked GlobalizationResolveDllImport
             // registry before ordinary library loading. The implementation
@@ -164,9 +177,10 @@ module GlobalizationProfile =
                 if loaded |> Array.filter(fun p -> (Path.GetFileName p).StartsWith(prefix,StringComparison.Ordinal)) |> Array.length <> 1 then
                     failwith $"Unproven single ICU dependency: {prefix}"
             let loader=loaded |> Array.find(fun p -> Path.GetFileName p="ld-linux-x86-64.so.2")
+            if nix && loader<>NixProfile.text "loaderPath" then failwith "Nix profile loader selection changed"
             let code,version,_=Processes.runWithEnvironment ["LANG","C";"LC_ALL","C"] loader ["--version"] "/" 10000
             let versionLine=(version.Split('\n'))[0]
-            if code<>0 || not(versionLine.EndsWith("version 2.41.",StringComparison.Ordinal)) then failwith "Unsupported glibc loader version"
+            if code<>0 || not(versionLine.EndsWith($"version {loaderVersion}.",StringComparison.Ordinal)) then failwith "Unsupported glibc loader version"
             let code,help,_=Processes.runWithEnvironment ["LANG","C";"LC_ALL","C"] loader ["--help"] "/" 10000
             if code<>0 then failwith "Cannot inspect dynamic-loader search paths"
             let defaults=help.Split('\n') |> Array.choose(fun line ->
@@ -178,22 +192,24 @@ module GlobalizationProfile =
                     Some(Paths.canonical path)
                 else None)
             if defaults.Length=0 || defaults.Length>16 then failwith "Unsupported dynamic-loader default paths"
-            let cache="/etc/ld.so.cache"
-            let cacheBefore=Fingerprints.file cache
-            let cached=cachedIcuPaths cache
+            let cache=if nix then NixProfile.text "loaderCache" else "/etc/ld.so.cache"
+            if nix && (File.Exists cache || Directory.Exists cache) then failwith "Nix profile requires the witnessed absent loader cache"
+            let cacheBefore=Fingerprints.state cache
+            let cached=if nix then [||] else cachedIcuPaths cache
             inputs.Add cache |> ignore
+            if nix then for file in NixProfile.files do inputs.Add file.path |> ignore
             let search=HashSet<string>(defaults,Paths.comparer)
             for path in cached do search.Add(Path.GetDirectoryName path) |> ignore
             for path in loaded do
                 inputs.Add path |> ignore
-                for directory in elfSearchPaths path do search.Add directory |> ignore
+                for directory in elfSearchPaths nix path do search.Add directory |> ignore
             if search.Count>64 then failwith "Dynamic-loader search-domain limit exceeded"
             let directories=HashSet<string>(search,Paths.comparer)
             for directory in [|Path.Combine(installation,"sdk");Path.Combine(installation,"host/fxr");Path.Combine(installation,"shared/Microsoft.NETCore.App");sdkRoot;runtime;Path.GetDirectoryName loader|] do directories.Add directory |> ignore
             for path in loaded |> Array.filter(fun p -> Paths.within installation p) do directories.Add(Path.GetDirectoryName path) |> ignore
             // A new version is a membership mutation. Existing alternative
             // versions are outside this first tested host-selection profile.
-            for parent,expected in [|Path.Combine(installation,"sdk"),"10.0.400";Path.Combine(installation,"host/fxr"),"10.0.11";Path.Combine(installation,"shared/Microsoft.NETCore.App"),"10.0.11"|] do
+            for parent,expected in [|Path.Combine(installation,"sdk"),sdkVersion;Path.Combine(installation,"host/fxr"),runtimeVersion;Path.Combine(installation,"shared/Microsoft.NETCore.App"),runtimeVersion|] do
                 for directory in Directory.EnumerateDirectories parent do
                     if Path.GetFileName directory<>expected then failwith "Multiple installed host/runtime/SDK choices require a supported selection profile"
             for path in [|Path.Combine(sdkRoot,"MSBuild.runtimeconfig.json");Path.Combine(sdkRoot,"MSBuild.deps.json");Path.Combine(runtime,"Microsoft.NETCore.App.deps.json");Path.Combine(runtime,".version");Path.Combine(runtime,"libSystem.Globalization.Native.so")|] do inputs.Add path |> ignore
@@ -244,7 +260,8 @@ module GlobalizationProfile =
                 for row in rows do digest.AppendData row
                 {|path=directory;exists=exists;entries=rows.Length;sha256=digest.GetHashAndReset() |> Convert.ToHexString |> fun x -> x.ToLowerInvariant()|}
             let selections=directories |> Seq.sortWith (fun a b -> StringComparer.Ordinal.Compare(a,b)) |> Seq.map capture |> Seq.toArray
-            let files=inputs |> Seq.sortWith (fun a b -> StringComparer.Ordinal.Compare(a,b)) |> Seq.map(fun path -> addLinks path; Fingerprints.file path) |> Seq.toArray
+            let files=inputs |> Seq.sortWith (fun a b -> StringComparer.Ordinal.Compare(a,b)) |> Seq.map(fun path -> addLinks path; Fingerprints.state path) |> Seq.toArray
+            if nix then NixProfile.verify files
             let hashes=files |> Array.map(fun stamp -> stamp.path,stamp.sha256) |> Map.ofArray
             for trace in traces do
                 let observed=Json.array "loadedFileHashes" trace
@@ -258,14 +275,14 @@ module GlobalizationProfile =
                     match observed |> Array.tryFind(fun input -> Paths.canonical(Json.str "path" "" input)=path) with
                     | Some input when Json.str "sha256" "" input=hashes[path] -> ()
                     | _ -> failwith "Runtime input lacks matching evaluation-time provenance"
-            if (Fingerprints.file cache).sha256<>cacheBefore.sha256 then failwith "Dynamic-loader cache changed during capture"
+            if (Fingerprints.state cache).sha256<>cacheBefore.sha256 then failwith "Dynamic-loader cache changed during capture"
             for selection in selections do
                 let current=capture selection.path
                 if current<>selection then failwith "Globalization selection directory changed during capture"
             for path in linkStates.Keys |> Seq.toArray do
                 if rawLink path<>linkStates[path] then failwith "Globalization path link changed during capture"
             let links=linkStates |> Seq.sortBy(fun pair -> pair.Key) |> Seq.map(fun pair -> {|path=pair.Key;target=pair.Value|}) |> Seq.toArray
-            let result=Json.node {|profile="linux-x64-dotnet10-icu-v1";cultureName=Json.str "cultureName" "" first;uiCultureName=Json.str "uiCultureName" "" first;libcMessagesLocale=libcMessages;sortVersion=sortVersion;sortId=Json.str "sortId" "" first;runtimeVersion="10.0.11";loaderVersion="2.41";files=files;selectionDirectories=selections;pathLinks=links|}
+            let result=Json.node {|profile=(if nix then NixProfile.text "profile" else "linux-x64-dotnet10-icu-v1");sdkRoot=sdkRoot;cultureName=Json.str "cultureName" "" first;uiCultureName=Json.str "uiCultureName" "" first;libcMessagesLocale=libcMessages;sortVersion=sortVersion;sortId=Json.str "sortId" "" first;runtimeVersion=runtimeVersion;loaderVersion=loaderVersion;files=files;selectionDirectories=selections;pathLinks=links|}
             result,inputs |> Seq.toArray,diagnostics.ToArray()
         with error ->
             diagnostics.Add($"Globalization startup profile is unsupported: {error.Message}")

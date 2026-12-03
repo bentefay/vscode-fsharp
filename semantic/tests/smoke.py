@@ -14,6 +14,20 @@ def run(*args, cwd=ROOT):
     return p.stdout
 
 
+def selected_sdk():
+    version = run('--version').strip()
+    assert version in {'10.0.400', '10.0.404'}, version
+    return DOTNET.parent / 'sdk' / version
+
+
+def selected_framework_references():
+    versions = {'10.0.400': '10.0.11', '10.0.404': '10.0.15'}
+    directory = DOTNET.parent / 'packs/Microsoft.NETCore.App.Ref' / versions[selected_sdk().name] / 'ref/net10.0'
+    references = sorted(map(str, directory.glob('*.dll')))
+    assert references, directory
+    return references
+
+
 def request(method, parameters):
     p = subprocess.Popen([str(DOTNET), str(HELPER), "--once"], env=ENV, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     owned = {p.pid: None}

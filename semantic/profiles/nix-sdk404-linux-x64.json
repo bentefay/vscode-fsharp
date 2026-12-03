@@ -1,0 +1,98 @@
+{
+  "schemaVersion": 1,
+  "profile": "linux-x64-nix-sdk404-icu78-v1",
+  "sdkRoot": "/nix/store/y17l5pif133ssblblglayjdcngj9b4wr-dotnet-sdk-10.0.404/share/dotnet/sdk/10.0.404",
+  "sdkVersion": "10.0.404",
+  "runtimeVersion": "10.0.15",
+  "loaderVersion": "2.44",
+  "loaderPath": "/nix/store/r3hvhzl5fxhrgn0rfy5g7rda17702pj4-glibc-2.44-57/lib/ld-linux-x86-64.so.2",
+  "loaderCache": "/nix/store/r3hvhzl5fxhrgn0rfy5g7rda17702pj4-glibc-2.44-57/etc/ld.so.cache",
+  "localeArchive": "/nix/store/57v3qb3a5ldwp0vddj1lr8xhvlw8473h-glibc-locales-2.44-57/lib/locale/locale-archive",
+  "files": [
+    {
+      "path": "/nix/store/57v3qb3a5ldwp0vddj1lr8xhvlw8473h-glibc-locales-2.44-57/lib/locale/locale-archive",
+      "sha256": "53851ab7caa5a0f893056762a6abff4e383ea06c0e6b276ee16876499e712d27"
+    },
+    {
+      "path": "/nix/store/f6sc8iqwxy7ig3lqi07as1pz5mag109i-icu4c-78.3/lib/libicudata.so.78.3",
+      "sha256": "06a404c1e0e52076b074fd16ca13811b02ad585b2fc9848293395effe79c4619"
+    },
+    {
+      "path": "/nix/store/f6sc8iqwxy7ig3lqi07as1pz5mag109i-icu4c-78.3/lib/libicui18n.so.78.3",
+      "sha256": "82783c7677a02ba775f3288bf5866035181ee7455a29b6da6e7b60b05ce397cc"
+    },
+    {
+      "path": "/nix/store/f6sc8iqwxy7ig3lqi07as1pz5mag109i-icu4c-78.3/lib/libicuuc.so.78.3",
+      "sha256": "cdf807bc3a92c5a638e83f517b53217af42cf2870e600265d519a076a84ed2b3"
+    },
+    {
+      "path": "/nix/store/r3hvhzl5fxhrgn0rfy5g7rda17702pj4-glibc-2.44-57/lib/ld-linux-x86-64.so.2",
+      "sha256": "2a38e07f7b5cdf8cf47bc1e1d4a92557a1c839f3af6ff663b1d3a4dcd4e9ac15"
+    },
+    {
+      "path": "/nix/store/r3hvhzl5fxhrgn0rfy5g7rda17702pj4-glibc-2.44-57/lib/libc.so.6",
+      "sha256": "6ea4647d784b827b8a6b208210ae02cef3ce9143975844804caa6b5c40acf8c3"
+    },
+    {
+      "path": "/nix/store/y17l5pif133ssblblglayjdcngj9b4wr-dotnet-sdk-10.0.404/share/dotnet/dotnet",
+      "sha256": "e7a8e4ee7c84eb58ae8166b4024dbadde7138c9ee1e69ea1236883b363051be1"
+    },
+    {
+      "path": "/nix/store/y17l5pif133ssblblglayjdcngj9b4wr-dotnet-sdk-10.0.404/share/dotnet/host/fxr/10.0.15/libhostfxr.so",
+      "sha256": "d93bd1e76bd052796a0f3217c5c38c188d178c4faee2c06a44f636f85a9b0258"
+    },
+    {
+      "path": "/nix/store/y17l5pif133ssblblglayjdcngj9b4wr-dotnet-sdk-10.0.404/share/dotnet/sdk/10.0.404/MSBuild.deps.json",
+      "sha256": "7698e59a8dcc2404492ada07a6507d199c6a3b3a131199da98ec80c7e356c6c2"
+    },
+    {
+      "path": "/nix/store/y17l5pif133ssblblglayjdcngj9b4wr-dotnet-sdk-10.0.404/share/dotnet/sdk/10.0.404/MSBuild.dll",
+      "sha256": "d372332603f90b36f775c98d086e96f6506d69dad3643a4660594bea158572c3"
+    },
+    {
+      "path": "/nix/store/y17l5pif133ssblblglayjdcngj9b4wr-dotnet-sdk-10.0.404/share/dotnet/sdk/10.0.404/MSBuild.runtimeconfig.json",
+      "sha256": "e56b0f912ef0af6865ee9676195c398619cb3204e19767d928d44d104e33af1f"
+    },
+    {
+      "path": "/nix/store/y17l5pif133ssblblglayjdcngj9b4wr-dotnet-sdk-10.0.404/share/dotnet/sdk/10.0.404/Microsoft.Build.Framework.dll",
+      "sha256": "633f70bace02772af45bdd3a166d665b64b98fd478b7dd942ed344b9af92a450"
+    },
+    {
+      "path": "/nix/store/y17l5pif133ssblblglayjdcngj9b4wr-dotnet-sdk-10.0.404/share/dotnet/sdk/10.0.404/Microsoft.Build.dll",
+      "sha256": "cb9a63a905c0010c43dea1cbb8d87aa64484cc4140bfd3adb4ea469b75139a0f"
+    },
+    {
+      "path": "/nix/store/y17l5pif133ssblblglayjdcngj9b4wr-dotnet-sdk-10.0.404/share/dotnet/sdk/10.0.404/Microsoft.NET.Sdk.WorkloadMSBuildSdkResolver.dll",
+      "sha256": "dc703501b9012b0940f8275371e73ef4dae214884e016d37b6145196b6487e64"
+    },
+    {
+      "path": "/nix/store/y17l5pif133ssblblglayjdcngj9b4wr-dotnet-sdk-10.0.404/share/dotnet/shared/Microsoft.NETCore.App/10.0.15/.version",
+      "sha256": "c46367f32817df0e4d3a953e7f836d256db8f569d78763b39f67e5c3eb5f94e9"
+    },
+    {
+      "path": "/nix/store/y17l5pif133ssblblglayjdcngj9b4wr-dotnet-sdk-10.0.404/share/dotnet/shared/Microsoft.NETCore.App/10.0.15/Microsoft.NETCore.App.deps.json",
+      "sha256": "751bdb7b6e865a33e74cf32ab0dc4e52f35c65ce3c6a42bb33de8f3bf01aa273"
+    },
+    {
+      "path": "/nix/store/y17l5pif133ssblblglayjdcngj9b4wr-dotnet-sdk-10.0.404/share/dotnet/shared/Microsoft.NETCore.App/10.0.15/System.Private.CoreLib.dll",
+      "sha256": "7695a1baf57e53934fc8616726a6789ed9f09c1990ef67f9811ca0c7f51251ff"
+    },
+    {
+      "path": "/nix/store/y17l5pif133ssblblglayjdcngj9b4wr-dotnet-sdk-10.0.404/share/dotnet/shared/Microsoft.NETCore.App/10.0.15/libcoreclr.so",
+      "sha256": "f50548e981c1a481269e5223c184863be44607ae85d3ca9b9e42a1e55e486c45"
+    },
+    {
+      "path": "/nix/store/y17l5pif133ssblblglayjdcngj9b4wr-dotnet-sdk-10.0.404/share/dotnet/shared/Microsoft.NETCore.App/10.0.15/libcoreclrtraceptprovider.so",
+      "sha256": "e784567f2c8a3de2dc5e783bc0bc86488f9feeb8792f5ea46bcdbe52cf70f371"
+    },
+    {
+      "path": "/nix/store/y17l5pif133ssblblglayjdcngj9b4wr-dotnet-sdk-10.0.404/share/dotnet/shared/Microsoft.NETCore.App/10.0.15/libhostpolicy.so",
+      "sha256": "265e05b6d1473af960a75add4cd32b27a8b471e49ed14720df5f87e795637e22"
+    }
+  ],
+  "compilerProfile": {
+    "assemblyIdentity": "FSharp.Compiler.Service, Version=43.13.404.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a",
+    "informationalVersion": "43.13.404-servicing.26529.119+2ab2854867733112c84ac12c4273d7970ac3afdf",
+    "sha256": "f1ee8e34266c7dfad885ad381788abef8686847c74efcca695b24aeb58afbc10"
+  }
+}

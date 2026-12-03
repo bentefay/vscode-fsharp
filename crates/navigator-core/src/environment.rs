@@ -76,6 +76,7 @@ pub const HOST_SELECTORS: &[&str] = &[
     "MSBUILDENABLEALLPROPERTYFUNCTIONS",
     "MSBUILDNOAUTORESPONSE",
 ];
+const NIX_SELECTORS: &[&str] = &["LOCALE_ARCHIVE_2_27"];
 
 pub fn validate(certificate: &Value) -> Result<()> {
     validate_with(certificate, &mut crate::validation::Generation::default())
@@ -108,7 +109,11 @@ fn validate_environment(
     validate_current_with(certificate, &current, generation)
 }
 fn validate_selector_case(key: &str) -> Result<()> {
-    for expected in GLOBALIZATION_SELECTORS.iter().chain(HOST_SELECTORS) {
+    for expected in GLOBALIZATION_SELECTORS
+        .iter()
+        .chain(HOST_SELECTORS)
+        .chain(NIX_SELECTORS)
+    {
         anyhow::ensure!(
             !key.eq_ignore_ascii_case(expected) || key == *expected,
             "Noncanonical case of startup environment selector: {key}"
@@ -193,6 +198,14 @@ fn validate_current_with(
             seen.contains(&name.to_ascii_lowercase()),
             "Evaluated environment certificate lacks globalization selector: {name}"
         );
+    }
+    if certificate["globalization"]["profile"] == globalization::NIX_PROFILE {
+        for name in NIX_SELECTORS {
+            anyhow::ensure!(
+                seen.contains(&name.to_ascii_lowercase()),
+                "Nix environment certificate lacks selector: {name}"
+            );
+        }
     }
     globalization::validate_with(
         certificate
@@ -318,5 +331,15 @@ mod tests {
         assert!(validate_selector_case("Lc_All").is_err());
         assert!(validate_selector_case("fsharp_navigator_dotnet").is_err());
         assert!(validate_selector_case("ordinary_custom_property").is_ok());
+        assert!(validate_selector_case("locale_archive_2_27").is_err());
+    }
+    #[test]
+    fn nix_profile_requires_the_versioned_locale_selector() {
+        let mut cert = test_certificate(&HashMap::new());
+        cert["globalization"]["profile"] = json!(globalization::NIX_PROFILE);
+        assert!(validate_current(&cert, &HashMap::new())
+            .unwrap_err()
+            .to_string()
+            .contains("LOCALE_ARCHIVE_2_27"));
     }
 }

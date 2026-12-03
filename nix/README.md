@@ -9,26 +9,27 @@ official .NET release metadata on 2026-11-25. This replaces the vulnerable
 only and is not selected by devenv.
 
 The builder and other packages still use the nixpkgs revision in `devenv.yaml`.
-The new SDK/runtime is outside the existing semantic certificate contracts.
-It does not change an opened project's
+The narrowly pinned Linux x64 closure now has an explicit preparation profile;
+see [its qualification and limits](../semantic/profiles/README.md).
+This does not change an opened project's
 `global.json`, force its SDK, or force a culture. Projects requiring another SDK
 still need that SDK and a reviewed preparation profile.
 
-**Reusable project preparation on this patched toolchain remains unsupported.** The pinned
+**Toolchain qualification does not qualify an arbitrary project graph.** The pinned
 nixpkgs uses glibc2.44/ICU78.3, patched loader-cache selection and locale archive
-overrides. The accepted preparation profile was tested with glibc2.41 and the
-ordinary .NET10.0.11 host. Pinning managed tool versions does not make those
-environments equivalent. The CLI reports this boundary, and the helper's actual
-input checks remain authoritative; an unsupported model generates no editor
-settings.
+overrides. A separate profile pins the actual implementation and locale archive
+bytes, patched absent loader cache, search directories and raw symlinks. It keeps
+the legacy glibc2.41 contract separate. The helper and Rust independently check
+the profile; unsupported membership or metadata still generates no settings.
+Actual Cosmos complete preparation remains blocked by provider inventory and
+unmodeled consumer targets. No editor preparation action is enabled by this work.
 
 A bounded rootless Nix proof has now evaluated the real pinned derivation,
 realized this SDK with the normal Nix sandbox, and restored/built a tiny F#
 project under it. The unchanged helper correctly rejected its unreviewed glibc
 profile. The 2026-11-25 security follow-up additionally exercised the full devenv shell,
 native build/check and sandboxed packaged editor on Ubuntu 26.04.1 x64 with
-Code 1.147.0. Nix preparation mutation controls and a new semantic certificate
-profile remain unverified. See
+Code 1.147.0. The subsequent profile controls are documented separately above. See
 `docs/review/nix-portability-audit/rootless/README.md` for exact commands and
 executed layers. Ordinary task-local tool checks remain separate evidence.
 
@@ -37,7 +38,7 @@ successful version check or SDK package build is not a preparation certificate.
 
 See `docs/review/nix-portability-audit/README.md` for the source evidence, exact
 executed/unexecuted boundary and required loader/locale mutation controls. The
-current profile's locale guards are unchanged.
+current profile still rejects unmodeled locale and loader overrides.
 
 The runtime upgrade follows Microsoft's advisories, including
 [CVE-2026-109475](https://github.com/advisories/GHSA-3g4v-f5gv-c7xf), whose .NET 10

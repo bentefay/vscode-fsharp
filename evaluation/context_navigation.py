@@ -14,11 +14,12 @@ def main():
     parser.add_argument('--binary', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--settings', type=Path)
+    parser.add_argument('--manifest', type=Path, default=Path(__file__).parent/'context-navigation.json')
     args = parser.parse_args()
-    manifest_path = Path(__file__).parent / 'context-navigation.json'
+    manifest_path = args.manifest
     manifest = json.loads(manifest_path.read_text())
     args.output.mkdir(parents=True, exist_ok=False)
-    report = {'scope': 'Five authored Cosmos cross-file definitions; no reference-completeness or editor claim',
+    report = {'scope': 'Authored cross-file definitions; no reference-completeness or editor claim',
               'rows': [], 'lifecycle': [], 'failures': [], 'sourceHashes': {},
               'binarySha256': hashlib.sha256(args.binary.read_bytes()).hexdigest(),
               'oracleSha256': hashlib.sha256(manifest_path.read_bytes()).hexdigest()}

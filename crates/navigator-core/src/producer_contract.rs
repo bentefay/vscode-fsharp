@@ -26,7 +26,7 @@ const REVOKED_ALGORITHMS: &[&str] = &["binary-facts-v0", "binary-facts-v1"];
 const REVOKED_IMPLEMENTATIONS: &[(&str, &str)] = &[];
 
 fn policy(revoked_algorithms: &[&str], revoked_implementations: &[(&str, &str)]) -> Value {
-    json!({"policyVersion":1,"envelopeSchemaVersion":2,"metadataCertificateVersion":CERTIFICATE_VERSION,"contract":CONTRACT,"algorithmId":ALGORITHM,"componentVersions":COMPONENTS.iter().map(|(k,v)|(k.to_string(),json!(v))).collect::<serde_json::Map<String,Value>>(),"compilerProfile":{"assemblyIdentity":FCS_IDENTITY,"informationalVersion":FCS_INFORMATIONAL},"runtime":RUNTIME,"requiredImplementationRoles":["exporter","fcs"],"revokedAlgorithms":revoked_algorithms,"revokedImplementations":revoked_implementations})
+    json!({"policyVersion":2,"envelopeSchemaVersion":2,"metadataCertificateVersion":CERTIFICATE_VERSION,"contract":CONTRACT,"algorithmId":ALGORITHM,"componentVersions":COMPONENTS.iter().map(|(k,v)|(k.to_string(),json!(v))).collect::<serde_json::Map<String,Value>>(),"compilerProfile":{"assemblyIdentity":FCS_IDENTITY,"informationalVersion":FCS_INFORMATIONAL},"runtime":RUNTIME,"qualifiedNixProfile":crate::project::environment::globalization::nix_profile(),"requiredImplementationRoles":["exporter","fcs"],"revokedAlgorithms":revoked_algorithms,"revokedImplementations":revoked_implementations})
 }
 fn policy_digest(value: &Value) -> String {
     format!(
@@ -77,14 +77,28 @@ fn validate_with(
                 == Some(*version)),
         "Metadata producer component versions are unsupported"
     );
+    let profile = crate::project::environment::globalization::nix_profile();
+    let nix = producer["runtime"]
+        == format!(".NET {}", profile["runtimeVersion"].as_str().unwrap())
+        && producer["runtimeProfile"] == profile["profile"]
+        && producer["compilerProfile"]["assemblyIdentity"]
+            == profile["compilerProfile"]["assemblyIdentity"]
+        && producer["compilerProfile"]["informationalVersion"]
+            == profile["compilerProfile"]["informationalVersion"]
+        && producer["runtimeImplementationHashes"] == profile["files"]
+        && producer["implementationHashes"]
+            .as_array()
+            .is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    row["role"] == "fcs" && row["sha256"] == profile["compilerProfile"]["sha256"]
+                })
+            });
+    let legacy = producer["compilerProfile"]["assemblyIdentity"] == FCS_IDENTITY
+        && producer["compilerProfile"]["informationalVersion"] == FCS_INFORMATIONAL
+        && producer["runtime"] == RUNTIME;
     anyhow::ensure!(
-        producer["compilerProfile"]["assemblyIdentity"] == FCS_IDENTITY
-            && producer["compilerProfile"]["informationalVersion"] == FCS_INFORMATIONAL,
-        "Metadata producer compiler profile is unsupported"
-    );
-    anyhow::ensure!(
-        producer["runtime"] == RUNTIME,
-        "Metadata producer runtime profile is unsupported"
+        legacy || nix,
+        "Metadata producer compiler/runtime implementation profile is unsupported"
     );
     let implementations = producer["implementationHashes"]
         .as_array()
@@ -130,6 +144,7 @@ pub fn certificate() -> Value {
         "requiredImplementationRoles",
         "revokedAlgorithms",
         "revokedImplementations",
+        "qualifiedNixProfile",
     ] {
         object.remove(key);
     }
@@ -142,6 +157,46 @@ pub fn certificate() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nix_profile_requires_matched_compiler_runtime_and_implementation_evidence() {
+        let profile = crate::project::environment::globalization::nix_profile();
+        let mut value = certificate();
+        value["producer"]["runtime"] = json!(format!(
+            ".NET {}",
+            profile["runtimeVersion"].as_str().unwrap()
+        ));
+        value["producer"]["compilerProfile"] = json!({"assemblyIdentity":profile["compilerProfile"]["assemblyIdentity"],"informationalVersion":profile["compilerProfile"]["informationalVersion"]});
+        value["producer"]["runtimeProfile"] = profile["profile"].clone();
+        value["producer"]["runtimeImplementationHashes"] = profile["files"].clone();
+        value["producer"]["implementationHashes"][1]["sha256"] =
+            profile["compilerProfile"]["sha256"].clone();
+        validate(&value).unwrap();
+        for (pointer, replacement) in [
+            ("/producer/runtime", json!(RUNTIME)),
+            ("/producer/runtimeProfile", json!("unqualified")),
+            (
+                "/producer/compilerProfile/assemblyIdentity",
+                json!(FCS_IDENTITY),
+            ),
+            (
+                "/producer/implementationHashes/1/sha256",
+                json!("0".repeat(64)),
+            ),
+            (
+                "/producer/runtimeImplementationHashes/0/sha256",
+                json!("0".repeat(64)),
+            ),
+        ] {
+            let mut changed = value.clone();
+            *changed.pointer_mut(pointer).unwrap() = replacement;
+            assert!(validate(&changed).is_err(), "Accepted {pointer}");
+        }
+        value["producer"]["runtimeImplementationHashes"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        assert!(validate(&value).is_err());
+    }
     #[test]
     fn reviewed_profile_accepts_producer_evidence_without_live_paths() {
         let value = certificate();
