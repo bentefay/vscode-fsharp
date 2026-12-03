@@ -172,6 +172,9 @@ pub enum TypeSource {
         function: usize,
         arguments: u32,
     },
+    Match {
+        start: usize,
+    },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BindingTypeFact {

@@ -26,10 +26,12 @@ signature-context requirements. A module alias qualifier can identify its local
 declaration even when the aliased module's exports remain unknown.
 
 Explicit anonymous-record annotations retain their field ranges and binding
-identity. Match results can retain a source owner when every branch is an alias
-or record copy of the same proven local declaration. Unknown or differently bound
-branch tails prevent that fact; matching variable spelling is insufficient.
-Nested matches use the same bounded branch rule. Recursive module/namespace
+identity. Match results retain explicit branch constraints. The document owner
+solver requires every branch to agree on one positively resolved nominal owner;
+fresh record branches must supply that owner's complete unqualified field set.
+Unknown or conflicting branches prevent the proof. Nested matches use the same
+bounded rule, and repeated owner annotations are resolved once per query.
+Recursive module/namespace
 uncertainty remains a barrier for module values, while the document route can
 discharge that specific barrier for independently scoped local binders and
 explicit anonymous-record annotations.

@@ -4170,6 +4170,10 @@ impl Workspace {
                 return self.named_type(path, parsed, *token, name, depth + 1)
             }
             TypeSource::Alias { token } => return self.value_type(path, parsed, *token, depth + 1),
+            // The acknowledged-document owner solver can prove some complete
+            // branch constraints. Do not turn a syntax join into a contextual
+            // type identity without that same evidence contract.
+            TypeSource::Match { .. } => return Ok(None),
             TypeSource::Record { fields, copy } => {
                 if let Some(receiver) = copy {
                     return self.value_type(path, parsed, *receiver, depth + 1);

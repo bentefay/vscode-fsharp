@@ -66,61 +66,135 @@ fn record_member_target(
             .find(|f| f.binding == receiver.token)
             .map(|f| &f.source);
     }
-    for _ in 0..16 {
+    let Some(fact) = fact else {
+        return Ok(None);
+    };
+    let mut pending = vec![fact.clone()];
+    let mut owners = std::collections::BTreeMap::new();
+    let mut owner = None;
+    let mut record_constraints = Vec::new();
+    let mut joined = false;
+    let mut steps = 0;
+    while let Some(fact) = pending.pop() {
         cancellation.check()?;
+        steps += 1;
+        if steps > 256 || pending.len() > 256 {
+            return Ok(None);
+        }
         match fact {
-            Some(TypeSource::Alias { token }) => {
-                let Some(receiver) = binding(parsed, *token, allow_module_values) else {
+            TypeSource::Alias { token } => {
+                let Some(receiver) = binding(parsed, token, allow_module_values) else {
                     return Ok(None);
                 };
-                if let Some(field) = anonymous_field(receiver) {
-                    return Ok(Some(field));
+                if !joined && pending.is_empty() {
+                    if let Some(field) = anonymous_field(receiver) {
+                        return Ok(Some(field));
+                    }
                 }
-                fact = parsed
+                let Some(fact) = parsed
                     .binding_types
                     .iter()
                     .find(|f| f.binding == receiver.token)
-                    .map(|f| &f.source);
+                else {
+                    return Ok(None);
+                };
+                pending.push(fact.source.clone());
             }
-            Some(TypeSource::Named {
-                token: type_token, ..
-            }) => {
-                let t = &parsed.tokens[*type_token];
-                let mut nominal_metrics = Metrics::default();
-                let answer = crate::local_lexical::query_with_metrics(
-                    snapshot,
-                    Position {
-                        line: t.line,
-                        character: t.column,
-                    },
-                    Operation::Definition,
-                    cancellation,
-                    &mut nominal_metrics,
-                )?;
-                metrics.parsed_bytes += nominal_metrics.parsed_bytes;
-                metrics.visited_nodes += nominal_metrics.visited_nodes;
-                let Some(answer) = answer else {
-                    return Ok(None);
-                };
-                let Some(record) = parsed.record_types.iter().find(|r| {
-                    let t = &parsed.tokens[r.token];
-                    r.kind == "record"
-                        && t.line == answer.declaration.start.line
-                        && t.column == answer.declaration.start.character
-                        && t.end_column == answer.declaration.end.character
-                }) else {
-                    return Ok(None);
-                };
-                return Ok(record
-                    .fields
+            TypeSource::Match { start } => {
+                joined = true;
+                let Some(matched) = parsed
+                    .match_expressions
                     .iter()
-                    .find(|f| f.kind == "field" && f.name == parsed.tokens[token].text)
-                    .map(|f| f.token));
+                    .find(|m| m.start == start)
+                    .filter(|m| m.complete)
+                else {
+                    return Ok(None);
+                };
+                for branch in &matched.branches {
+                    let Some(tail) = branch.tail.as_ref() else {
+                        return Ok(None);
+                    };
+                    pending.push(tail.clone());
+                }
+            }
+            TypeSource::Record { fields, copy } => {
+                if let Some(token) = copy {
+                    pending.push(TypeSource::Alias { token });
+                } else {
+                    record_constraints.push(fields);
+                }
+            }
+            TypeSource::Named {
+                token: type_token, ..
+            } => {
+                let resolved = if let Some(owner) = owners.get(&type_token) {
+                    *owner
+                } else {
+                    let t = &parsed.tokens[type_token];
+                    let mut nominal_metrics = Metrics::default();
+                    let answer = crate::local_lexical::query_with_metrics(
+                        snapshot,
+                        Position {
+                            line: t.line,
+                            character: t.column,
+                        },
+                        Operation::Definition,
+                        cancellation,
+                        &mut nominal_metrics,
+                    )?;
+                    metrics.parsed_bytes += nominal_metrics.parsed_bytes;
+                    metrics.visited_nodes += nominal_metrics.visited_nodes;
+                    let Some(answer) = answer else {
+                        return Ok(None);
+                    };
+                    let Some(record) = parsed.record_types.iter().find(|r| {
+                        let t = &parsed.tokens[r.token];
+                        r.kind == "record"
+                            && t.line == answer.declaration.start.line
+                            && t.column == answer.declaration.start.character
+                            && t.end_column == answer.declaration.end.character
+                    }) else {
+                        return Ok(None);
+                    };
+                    owners.insert(type_token, record.token);
+                    record.token
+                };
+                if owner.is_some_and(|prior| prior != resolved) {
+                    return Ok(None);
+                }
+                owner = Some(resolved);
             }
             _ => return Ok(None),
         }
     }
-    Ok(None)
+    let Some(record) = parsed.record_types.iter().find(|r| Some(r.token) == owner) else {
+        return Ok(None);
+    };
+    // A fresh record branch is constrained by the positively resolved nominal
+    // owner from another branch. Require the complete unqualified field set;
+    // a unique spelling alone cannot choose an owner.
+    let fields = record
+        .fields
+        .iter()
+        .filter(|f| f.kind == "field")
+        .collect::<Vec<_>>();
+    for labels in record_constraints {
+        let names = labels
+            .iter()
+            .map(|t| &parsed.tokens[*t].text)
+            .collect::<std::collections::BTreeSet<_>>();
+        if labels.len() != fields.len()
+            || names.len() != labels.len()
+            || labels.iter().any(|t| parsed.qualifier(*t).is_some())
+            || fields.iter().any(|f| !names.contains(&f.name))
+        {
+            return Ok(None);
+        }
+    }
+    Ok(fields
+        .iter()
+        .find(|f| f.name == parsed.tokens[token].text)
+        .map(|f| f.token))
 }
 
 pub(super) fn query_with_metrics(
@@ -350,6 +424,10 @@ mod tests {
         );
     }
     #[test]
+    fn document_match_fresh_record_uses_other_branch_owner_constraint() {
+        definition("module M\ntype State = { Value:int }\nlet read choice =\n    let seed:State = { Value=0 }\n    let result =\n        match choice with\n        | First -> seed\n        | Second value ->\n            match value with\n            | Third -> { Value=1 }\n            | Fourth -> seed\n    result.Value\n", Position { line:11,character:11 }, Range { start: Position { line:1,character:15 }, end: Position { line:1,character:20 } });
+    }
+    #[test]
     fn document_nested_match_record_owner_requires_uniform_branches() {
         definition("module M\ntype State = { Value:int }\nlet read choice =\n    let seed:State = { Value=0 }\n    let result =\n        match choice with\n        | First -> seed\n        | Second value ->\n            match value with\n            | Third -> { seed with Value=1 }\n            | Fourth -> seed\n    result.Value\n", Position { line:11,character:11 }, Range { start: Position { line:1,character:15 }, end: Position { line:1,character:20 } });
     }
@@ -391,9 +469,14 @@ mod tests {
         .is_none());
     }
     #[test]
-    fn document_match_owner_requires_every_branch_to_share_a_binding() {
-        for second in ["other", "unknown()", "(let seed = other in seed)"] {
-            let source = format!("module M\ntype State = {{ Value:int }}\nlet read choice (other:State) =\n    let seed:State = {{ Value=0 }}\n    let result =\n        match choice with\n        | First -> seed\n        | Second -> {second}\n    result.Value\n");
+    fn document_match_owner_rejects_unknown_or_conflicting_branch_types() {
+        for second in [
+            "other",
+            "unknown()",
+            "(let seed = other in seed)",
+            "{ Value=1; Extra=2 }",
+        ] {
+            let source = format!("module M\ntype State = {{ Value:int }}\ntype Other = {{ Value:int; Extra:int }}\nlet read choice (other:Other) =\n    let seed:State = {{ Value=0 }}\n    let result =\n        match choice with\n        | First -> seed\n        | Second -> {second}\n    result.Value\n");
             assert!(
                 query(
                     Snapshot {
@@ -403,7 +486,7 @@ mod tests {
                         source_hash: "test"
                     },
                     Position {
-                        line: 8,
+                        line: 9,
                         character: 11
                     },
                     Operation::Definition,

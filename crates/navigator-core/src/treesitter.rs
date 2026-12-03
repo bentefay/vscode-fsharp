@@ -2476,6 +2476,9 @@ impl Extractor<'_> {
             return Some(TypeSource::Alias { token });
         }
         match node.kind() {
+            "match_expression" if !node.has_error() => Some(TypeSource::Match {
+                start: node.start_byte(),
+            }),
             "typecast_expression" => {
                 let ty = children(node)
                     .into_iter()
@@ -2547,21 +2550,12 @@ impl Extractor<'_> {
             node = cs[0];
         }
     }
-    fn branch_tail_source(&self, node: Node<'_>) -> Option<TypeSource> {
-        self.branch_tail_source_inner(node, 0, &mut 8192)
-    }
-    fn branch_tail_source_inner(
-        &self,
-        mut node: Node<'_>,
-        depth: usize,
-        remaining: &mut usize,
-    ) -> Option<TypeSource> {
-        loop {
-            if depth >= 64 || *remaining == 0 || crate::cancellation::is_cancelled() {
-                return None;
-            }
-            *remaining -= 1;
-            if node.has_error() || self.intersects_literal_island(node) {
+    fn branch_tail_source(&self, mut node: Node<'_>) -> Option<TypeSource> {
+        for _ in 0..8192 {
+            if crate::cancellation::is_cancelled()
+                || node.has_error()
+                || self.intersects_literal_island(node)
+            {
                 return None;
             }
             let cs = method_children(node);
@@ -2569,47 +2563,10 @@ impl Extractor<'_> {
                 "paren_expression" if cs.len() == 1 => node = cs[0],
                 "sequential_expression" => node = *cs.last()?,
                 "declaration_expression" => node = node.child_by_field_name("in")?,
-                "match_expression" => {
-                    if raw(node, self.source).trim_start().starts_with("match!") {
-                        return None;
-                    }
-                    let groups = cs
-                        .iter()
-                        .filter(|n| n.kind() == "rules")
-                        .collect::<Vec<_>>();
-                    if groups.len() != 1 {
-                        return None;
-                    }
-                    let mut common = None;
-                    let mut representative = None;
-                    for rule in method_children(*groups[0]) {
-                        if rule.kind() != "rule" || rule.child_by_field_name("pattern").is_none() {
-                            return None;
-                        }
-                        let tail = self.branch_tail_source_inner(
-                            rule.child_by_field_name("block")?,
-                            depth + 1,
-                            remaining,
-                        )?;
-                        let token = match tail {
-                            TypeSource::Alias { token }
-                            | TypeSource::Record {
-                                copy: Some(token), ..
-                            } => token,
-                            _ => return None,
-                        };
-                        let declaration = self.parsed.local_binding(token)?;
-                        if declaration.top_level || common.is_some_and(|d| d != declaration.token) {
-                            return None;
-                        }
-                        common = Some(declaration.token);
-                        representative = Some(token);
-                    }
-                    return representative.map(|token| TypeSource::Alias { token });
-                }
                 _ => return self.expression_type_source(node),
             }
         }
+        None
     }
     fn explicit_tail_annotation(&self, mut expression: Node<'_>) -> Option<TypeSource> {
         loop {
@@ -3522,56 +3479,6 @@ impl Extractor<'_> {
                                 .and_then(|n| self.token(n))
                                 .filter(|t| declaration_tokens.contains(t))
                             {
-                                // A join of aliases/nominal record copies of
-                                // the same lexical value retains that value's
-                                // owner. Prove every branch by declaration
-                                // identity; a missing tail or shadowed name
-                                // cannot be filled in by spelling agreement.
-                                if body.kind() == "match_expression"
-                                    && annotation.is_none()
-                                    && children(left).iter().all(|n| n.kind() != "typed_pattern")
-                                {
-                                    self.extract_match_expression(body);
-                                    if let Some(matched) = self
-                                        .parsed
-                                        .match_expressions
-                                        .iter()
-                                        .find(|m| m.start == body.start_byte())
-                                        .filter(|m| m.complete)
-                                    {
-                                        let aliases = matched
-                                            .branches
-                                            .iter()
-                                            .map(|branch| {
-                                                let token = match branch.tail.as_ref()? {
-                                                    TypeSource::Alias { token } => *token,
-                                                    TypeSource::Record {
-                                                        copy: Some(token),
-                                                        ..
-                                                    } => *token,
-                                                    _ => return None,
-                                                };
-                                                let declaration =
-                                                    self.parsed.local_binding(token)?;
-                                                (!declaration.top_level
-                                                    && declaration.token != binding)
-                                                    .then_some((token, declaration.token))
-                                            })
-                                            .collect::<Option<Vec<_>>>();
-                                        if let Some(aliases) = aliases.filter(|a| {
-                                            !a.is_empty()
-                                                && a.iter()
-                                                    .all(|(_, declaration)| *declaration == a[0].1)
-                                        }) {
-                                            self.parsed.binding_types.push(BindingTypeFact {
-                                                binding,
-                                                source: TypeSource::Alias {
-                                                    token: aliases[0].0,
-                                                },
-                                            });
-                                        }
-                                    }
-                                }
                                 if let Some((name, token)) = annotation {
                                     self.parsed.binding_types.push(BindingTypeFact {
                                         binding,
@@ -3752,6 +3659,7 @@ impl Extractor<'_> {
         let receiver = match &source {
             TypeSource::Named { token, .. } | TypeSource::Alias { token } => *token,
             TypeSource::FunctionResult { function, .. } => *function,
+            TypeSource::Match { .. } => token,
             TypeSource::Record { fields, copy } => {
                 copy.or_else(|| fields.first().copied()).unwrap_or(token)
             }
