@@ -43,3 +43,13 @@ preparation from project-certificate validation when an indexed workspace is
 ready but a requested binding still cannot be completed within its allowance.
 The existing candidate-limit regressions preserve authored target ranges and
 incomplete labels while checking the source-byte exhaustion evidence.
+
+An unavailable contextual parse may be reused within the current request under
+the existing two-MiB request-cache allowance, with at most64 entries and64KiB
+per refusal. It remains unsupported syntax with its original reasons, never an
+empty export certificate or persisted summary. Source/overlay updates revoke
+the memo, project instances have distinct keys, and cancellation still precedes
+lookup. A new request retries independently, because parser time or allocation
+pressure may differ. `cli/bin/run test analysis-refusal` preserves the original
+duplicate-read failure and verifies edit recovery, instance separation and
+restart without lifting the read/parse budgets.

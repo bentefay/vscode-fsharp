@@ -188,6 +188,7 @@ export class TestCommand extends Command {
     if(this.layer==='unit') return check();
     if (this.layer === 'decompiler') { await buildDecompiler(); await exec('python3', ['semantic/Decompiler/test.py']); return; }
     if (this.layer === 'source-context') { await exec('cargo', ['test', '--workspace', '--locked', 'document_metadata_project_edges']); return; }
+    if (this.layer === 'analysis-refusal') { await exec('cargo', ['test', '--workspace', '--locked', 'unavailable_context_analysis']); return; }
     if (this.layer === 'method-applicability') { await exec('cargo', ['test', '--workspace', '--locked', 'instance_method_']); return; }
     if (this.layer === 'native') { await exec('cargo', ['test', '--workspace', '--locked']); return; }
     if (this.layer === 'candidate-budget') {

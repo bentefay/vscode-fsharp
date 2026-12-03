@@ -144,6 +144,9 @@ struct RequestCache {
     materialized_exports: HashSet<(String, String)>,
     contextual_facts: HashMap<(String, String, String), ContextualExportFacts>,
     contextual_exports: HashMap<(String, String, String), ContextualExports>,
+    // A parser refusal is useful only within this request, never as persisted
+    // export absence. Source/overlay updates invalidate this whole cache.
+    unavailable_contexts: HashMap<(String, String), Vec<u8>>,
     bytes: usize,
 }
 pub struct Index {
@@ -844,6 +847,13 @@ impl Index {
         path: &str,
         context: &SourceContext,
     ) -> Result<Option<ParsedFile>> {
+        if let Some(bytes) = self.request_cache.as_ref().and_then(|cache| {
+            cache
+                .unavailable_contexts
+                .get(&(path.into(), context.id.clone()))
+        }) {
+            return Ok(Some(postcard::from_bytes(bytes)?));
+        }
         let bytes:Option<Vec<u8>>=self.db.query_row("SELECT s.parsed FROM context_summaries s JOIN files f ON f.file_id=s.file_id JOIN paths p ON p.id=f.file_id WHERE p.path=?1 AND s.context=?2 AND s.hash=f.hash",params![path,context.id],|r|r.get(0)).optional()?;
         if let Some(bytes) = bytes {
             self.counters.index_hits += 1;
@@ -875,6 +885,19 @@ impl Index {
         self.counters.files_parsed += 1;
         self.cancellation.check()?;
         if parsed.tokens.is_empty() && !parsed.supported {
+            let bytes = postcard::to_allocvec(&parsed)?;
+            let charge = bytes.len() + path.len() + context.id.len() + 128;
+            if let Some(cache) = &mut self.request_cache {
+                if bytes.len() <= 64 * 1024
+                    && cache.unavailable_contexts.len() < 64
+                    && cache.bytes + charge <= 2 * 1024 * 1024
+                {
+                    cache.bytes += charge;
+                    cache
+                        .unavailable_contexts
+                        .insert((path.into(), context.id.clone()), bytes);
+                }
+            }
             return Ok(parsed);
         }
         let bytes = postcard::to_allocvec(&parsed)?;
@@ -2412,6 +2435,93 @@ mod tests {
         }
         fs::remove_dir_all(dir).unwrap();
     }
+    #[test]
+    fn unavailable_context_analysis_is_reused_only_inside_its_current_request() {
+        let dir = fixture_dir();
+        let path = dir.join("Shared.fs").to_string_lossy().into_owned();
+        let source = format!(
+            "module Shared\n(*{}*)\nlet broken = {}0{}\n",
+            " ".repeat(2200 * 1024),
+            "(".repeat(160),
+            ")".repeat(160)
+        );
+        fs::write(&path, &source).unwrap();
+        let context = SourceContext::new("/A.fsproj", vec![], "", "", &[], true);
+        let mut index = Index::open(&dir.join("cache"), 1, 8 * 1024 * 1024).unwrap();
+        index.sync_disk(&path, true, false).unwrap();
+        index.begin_request();
+        {
+            let _budget = crate::foreground::Scope::enter();
+            let first = index.parsed_in(&path, &context).unwrap();
+            assert!(first.tokens.is_empty() && !first.supported);
+            let parsed_before = index.counters.files_parsed;
+            let repeated = index
+                .parsed_in(&path, &context)
+                .expect("Same request must retain the unavailable analysis without rereading it");
+            assert!(repeated.tokens.is_empty() && !repeated.supported);
+            assert_eq!(repeated.reasons, first.reasons);
+            assert_eq!(index.counters.files_parsed, parsed_before);
+            assert!(
+                index.needs_summary_in(&path, &context).unwrap(),
+                "A refusal is not a persisted complete summary"
+            );
+        }
+        let other_context = SourceContext::new("/B.fsproj", vec!["B".into()], "", "", &[], true);
+        let before_other = index.counters.files_parsed;
+        assert!(!index.parsed_in(&path, &other_context).unwrap().supported);
+        assert_eq!(
+            index.counters.files_parsed,
+            before_other + 1,
+            "A different compilation instance must be analyzed independently"
+        );
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        index.set_cancellation(cancelled);
+        assert!(
+            index.parsed_in(&path, &context).is_err(),
+            "A memo cannot bypass cancellation"
+        );
+        index.set_cancellation(CancellationToken::new());
+        index.end_request();
+        index.begin_request();
+        let parsed_before = index.counters.files_parsed;
+        assert!(!index.parsed_in(&path, &context).unwrap().supported);
+        assert_eq!(
+            index.counters.files_parsed,
+            parsed_before + 1,
+            "A later request may retry its independent parser budget"
+        );
+        let valid = "module Shared\nlet value = 1\n";
+        let edited = index
+            .materialize_overlay_in(&path, valid, &context)
+            .unwrap();
+        let value = edited
+            .declarations
+            .iter()
+            .find(|d| d.name == "value")
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(edited.tokens[value.token].range()).unwrap(),
+            serde_json::json!({"start":{"line":1,"character":4},"end":{"line":1,"character":9}})
+        );
+        assert!(index
+            .materialize_overlay_in(&path, &source, &context)
+            .unwrap()
+            .tokens
+            .is_empty());
+        index.end_request();
+        drop(index);
+        let mut restarted = Index::open(&dir.join("cache"), 1, 8 * 1024 * 1024).unwrap();
+        restarted.sync_disk(&path, true, false).unwrap();
+        assert!(restarted
+            .parsed_in(&path, &context)
+            .unwrap()
+            .tokens
+            .is_empty());
+        assert_eq!(restarted.counters.files_parsed, 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn contextual_summaries_keep_branch_identities_and_overlay_ownership() {
         let dir = fixture_dir();
