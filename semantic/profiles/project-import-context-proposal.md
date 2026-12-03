@@ -27,7 +27,8 @@ new JSON index. Proposed shape:
       "projectPath": "/repo/P.fsproj",
       "targetFramework": "net10.0",
       "configuration": "Debug",
-      "environmentPath": "contexts/0000/builtins.fnmeta"
+      "environmentPath": "contexts/0000/builtins.fnmeta",
+      "environmentSha256": "..."
     }
   ]
 }
@@ -44,9 +45,9 @@ facts or authority independent of the model and child certificates.
 
 Propose child environment schema **4**, preserving factsVersion 2 and the
 existing reviewed producer/runtime contract, plus `importContextVersion: 1`
-and an `importContext` object containing the exact ordered requested reference
-paths and the explicit source-excluded assembly paths. Requested-name selection
-must also be recorded if it differs from the existing fixed default. Native
+and an `importContext` object with exact fields `requestedReferencePaths`
+(ordered), `sourceExcludedAssemblyPaths` (explicit canonical set) and
+`requestedNames` (the actual selection, including defaults). Native
 schema 4 validation preserves the current exact/partial declaration inventories
 and unknownDomains rules; it must not treat a partial provider domain as absent.
 Old native readers reject the new index/schema instead of interpreting a
@@ -151,3 +152,45 @@ First.Tag precedence controls remain independently authored by the source
 worker. Required aggregate, native-adapter and corpus checks follow actual
 implementation changes; unchanged suites need not be rerun while this remains
 a design proposal.
+
+## Early gates now executed
+
+The scoped publication path remains unimplemented. Independent early controls
+are now retained under `.cache/context-qualification/`:
+
+- `foreign-image-fixture-v2/report.json`: three PE-verified private images,
+  seeded from the existing unsigned C.dll and modified only at metadata-derived
+  string/table offsets. Seed bytes remain unchanged; no source project was
+  built or checked. The initial v1 report has the same image bytes and only
+  harmless top-level F# disposal warnings, corrected in v2.
+- `foreign-image-imports-before/report.json`: three separate one-shot imports
+  pass the authored per-image type inventories. Both required union controls
+  fail (equal identity/different exports and different version/different
+  exports). This is a preserved required coverage failure, not a successful
+  scoped/native test. The early control used the immutable v1 copies.
+- `project-import-feasibility-v1/report.json`: separate immutable actual
+  Common.Application.Tests and Common.Domain.Tests selections cover all 450
+  and 254 external effective images respectively, with zero uncovered images.
+  Both retain six unknown provider domains and partial completeness. The
+  imports took 29.495 and 7.827 seconds, sampled owned-tree peak RSS
+  1,422,016,512 and 665,833,472 bytes; neither number is a memory bound. This
+  closes the 16-image union omission for these two conflicting selections,
+  but does not qualify the remaining contexts, edge applicability, native
+  scoped consumption or external catalogs.
+- `project-reference-relevance-before/report.json`: nine evaluated private
+  cases preserve eight failures before emitting evaluated
+  `referenceOutputAssembly`. Cases cover default/explicit selection,
+  attribute/child exclusion, property-driven true/false, empty default,
+  unsupported value and conditionally omitted reference. All existing DLL/PDB
+  bytes remain unchanged; the conditionally absent edge control alone passes
+  before the producer correction.
+
+Coordinator approved scoped design at `msg_0afa09860758`, conditional on the
+early actual gate and native agreement. Native agreement adds the environment
+digest above and exact child field names; source-owner selection and all
+consulted-context freshness remain mandatory. The new edge distinction is
+nullable `projectReferenceBindings.referenceOutputAssembly`: derive it from
+evaluated ProjectReferenceWithConfiguration, never infer false from an empty
+image row. False plus images conflicts; true without proven selected images
+and missing/ambiguous values remain unknown. The relevance correction and
+native controls precede scoped publication acceptance.

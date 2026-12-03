@@ -144,6 +144,32 @@ export class TestCommand extends Command {
       await foreignProjectStaleness();
       return;
     }
+    if(this.layer==='foreign-image-fixture') {
+      for (const key of ['FSHARP_CONTEXT_OUTPUT', 'FSHARP_CONTEXT_SEED']) if (!process.env[key]) throw new Error(`${key} is required for authored private metadata images.`);
+      const dotnet = process.env.FSHARP_NAVIGATOR_DOTNET || 'dotnet';
+      const toolchain = await exec(dotnet, ['--info'], { capture: true });
+      const measurement = {method: 'private-metadata-fixture'};
+      await exec(dotnet, ['fsi', '--exec', 'semantic/tests/foreign_image_fixture.fsx'], {timeout: 60000, measurement});
+      await writeFile(path.join(process.env.FSHARP_CONTEXT_OUTPUT, 'process-evidence.json'), JSON.stringify({toolchain, measurement}, null, 2)+'\n');
+      return;
+    }
+    if(this.layer==='foreign-image-imports') {
+      for (const key of ['FSHARP_CONTEXT_OUTPUT', 'FSHARP_CONTEXT_FIXTURE', 'FSHARP_CONTEXT_HELPER']) if (!process.env[key]) throw new Error(`${key} is required for the authored divergent-consumer import controls.`);
+      const { foreignImageImports } = await import('../lib/foreign-image-imports.mjs');
+      await foreignImageImports();
+      return;
+    }
+    if(this.layer==='project-import-feasibility') {
+      for (const key of ['FSHARP_CONTEXT_OUTPUT', 'FSHARP_CONTEXT_MODEL', 'FSHARP_CONTEXT_HELPER']) if (!process.env[key]) throw new Error(`${key} is required for separate actual import feasibility.`);
+      const { projectImportFeasibility } = await import('../lib/project-import-feasibility.mjs');
+      await projectImportFeasibility();
+      return;
+    }
+    if(this.layer==='project-reference-relevance') {
+      for (const key of ['FSHARP_CONTEXT_OUTPUT', 'FSHARP_CONTEXT_FIXTURE', 'FSHARP_CONTEXT_HELPER']) if (!process.env[key]) throw new Error(`${key} is required for evaluated project-reference relevance controls.`);
+      await exec('python3', ['semantic/tests/project_reference_relevance.py'], {timeout: 300000});
+      return;
+    }
     if(this.layer==='test-project-membership') {
       if (!process.env.FSHARP_CONTEXT_OUTPUT) throw new Error('FSHARP_CONTEXT_OUTPUT is required for disposable test-project controls.');
       await exec('python3', ['scripts/dependency-age.py', '--cached']);
