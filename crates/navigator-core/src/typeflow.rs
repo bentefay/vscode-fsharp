@@ -5856,6 +5856,103 @@ mod tests {
         (path, ws)
     }
     #[test]
+    fn nominal_background_preparation_disk_revalidation_advances_snapshot() {
+        let (path, mut ws) = ordered_source_fixture(
+            "module Consumer\nopen Domain\nlet read (value:Target) = value\n",
+            &[("Data.fs", "module Domain\ntype Target = { Value:int }\n")],
+        );
+        ws._watcher = None;
+        ws.events = std::sync::mpsc::channel().1;
+        ws.background.requested = true;
+        while ws.background.status()["filesIndexed"] != 2 {
+            ws.background_step(crate::cancellation::CancellationToken::new())
+                .unwrap();
+        }
+        let before = ws.snapshot.clone();
+        fs::write(
+            path.join("Data.fs"),
+            "// changed after raw postings\nmodule Domain\ntype Target = { Value:int }\n",
+        )
+        .unwrap();
+        for _ in 0..10 {
+            if !ws.background_pending() {
+                break;
+            }
+            ws.background_step(crate::cancellation::CancellationToken::new())
+                .unwrap();
+        }
+        assert_ne!(
+            ws.snapshot, before,
+            "Contextual materialization must publish source changes found after the posting pass"
+        );
+        let answer = query(&mut ws, &path, "navigation/definition", 2, 16);
+        assert_eq!(answer["completeness"], "exact", "{answer}");
+        assert_eq!(
+            answer["locations"],
+            json!([{"uri":project::uri(path.join("Data.fs").to_str().unwrap()),"range":{"start":{"line":2,"character":5},"end":{"line":2,"character":11}}}])
+        );
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn nominal_background_preparation_closes_cold_parse_work_and_rebinds_dirty_sources() {
+        let source = "module Consumer\nopen Domain\nlet read (value: Target) = value.Value\n";
+        let (path, mut ws) = workspace(source);
+        let data = "module Domain\ntype Target = { Value:int }\n";
+        fs::write(path.join("Data.fs"), data).unwrap();
+        let mut compile = String::from("<Compile Include=\"Data.fs\"/>");
+        for n in 0..80 {
+            let name = format!("Noise{n}.fs");
+            fs::write(
+                path.join(&name),
+                format!(
+                    "module Noise{n}\n// Target remains only a raw posting\nlet unrelated = 0\n"
+                ),
+            )
+            .unwrap();
+            compile.push_str(&format!("<Compile Include=\"{name}\"/>"));
+        }
+        fs::write(
+            path.join("Main.fsproj"),
+            format!(
+                "<Project><ItemGroup>{compile}<Compile Include=\"Main.fs\"/></ItemGroup></Project>"
+            ),
+        )
+        .unwrap();
+        certify_type_names(&path, &mut ws, json!({}));
+        for phase in 0..3 {
+            if phase == 1 {
+                ws.dispatch("document/change",&json!({"path":path.join("Data.fs"),"version":1,"text":format!("// dirty shift\n{data}")})).unwrap();
+            } else if phase == 2 {
+                drop(ws);
+                ws = Workspace::open(&json!({"root":path})).unwrap();
+                certify_type_names(&path, &mut ws, json!({}));
+            }
+            ws.background.requested = true;
+            for _ in 0..1000 {
+                if !ws.background_pending() {
+                    break;
+                }
+                ws.background_step(crate::cancellation::CancellationToken::new())
+                    .unwrap();
+            }
+            assert_eq!(ws.background.phase, "ready");
+            let parses = ws.index.counters.files_parsed;
+            let result = query(&mut ws, &path, "navigation/definition", 2, 17);
+            assert_eq!(result["completeness"],"exact","{phase}: ready source instances must not spend a fresh 64-parse allowance: {result}");
+            assert_eq!(
+                result["locations"],
+                json!([{"uri":project::uri(path.join("Data.fs").to_str().unwrap()),"range":{"start":{"line":if phase==1 {2}else{1},"character":5},"end":{"line":if phase==1 {2}else{1},"character":11}}}])
+            );
+            assert!(
+                ws.index.counters.files_parsed - parses <= if phase == 1 { 1 } else { 0 },
+                "Prepared instances must be reused; dirty text is independently reanalyzed"
+            );
+        }
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
     fn ordered_source_open_order_selects_owner_not_global_spelling() {
         for reverse in [false, true] {
             let opens = if reverse {

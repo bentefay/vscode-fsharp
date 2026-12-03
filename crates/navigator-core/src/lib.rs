@@ -1340,7 +1340,11 @@ impl Workspace {
             }
             "workspace/index" => {
                 self.prepare_explicit_index_model()?;
-                let mut changed = false;
+                let force = p.get("force").and_then(Value::as_bool).unwrap_or(false);
+                if force {
+                    self.index.retry_prepared_refusals()?;
+                }
+                let mut changed = force;
                 for path in self.model.files.clone() {
                     changed |= self.refresh_file(
                         &path,

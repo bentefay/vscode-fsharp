@@ -158,6 +158,8 @@ pub struct Index {
     validated: HashMap<String, (DiskIdentity, String)>,
     validated_bytes: usize,
     request_cache: Option<RequestCache>,
+    prepared_refusals: HashMap<(String, String), (String, Vec<u8>)>,
+    prepared_refusal_bytes: usize,
     overlay_trace: Option<OverlayUpdateTrace>,
 }
 
@@ -235,6 +237,7 @@ impl Index {
         db.execute_batch(&format!("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=FILE; PRAGMA cache_size=-{}; PRAGMA mmap_size=0;
             CREATE TABLE IF NOT EXISTS paths(id INTEGER PRIMARY KEY,path TEXT NOT NULL UNIQUE);
             CREATE TABLE IF NOT EXISTS files(file_id INTEGER PRIMARY KEY, hash TEXT NOT NULL, stamp INTEGER NOT NULL, len INTEGER NOT NULL, dirty INTEGER NOT NULL, parsed BLOB, module TEXT);
+            CREATE TABLE IF NOT EXISTS context_refusals(file_id INTEGER,context TEXT,hash TEXT,parsed BLOB,PRIMARY KEY(file_id,context));
             CREATE TABLE IF NOT EXISTS context_summaries(file_id INTEGER,context TEXT,hash TEXT,parsed BLOB,PRIMARY KEY(file_id,context)) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS occurrences(name TEXT NOT NULL,file_id INTEGER NOT NULL,PRIMARY KEY(name,file_id)) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS occurrences_file ON occurrences(file_id);
@@ -304,7 +307,7 @@ impl Index {
             })
             .optional()?;
         if previous.as_deref() != Some(&fingerprint) {
-            db.execute_batch("DELETE FROM context_summaries; DELETE FROM files; DELETE FROM occurrences; DELETE FROM declarations; DELETE FROM modules; DELETE FROM answers; DELETE FROM name_coverage; DELETE FROM paths; DELETE FROM semantic_occurrences; DELETE FROM semantic_meta; DELETE FROM semantic_inputs; UPDATE state SET value=value+1 WHERE key='generation';")?;
+            db.execute_batch("DELETE FROM context_refusals; DELETE FROM context_summaries; DELETE FROM files; DELETE FROM occurrences; DELETE FROM declarations; DELETE FROM modules; DELETE FROM answers; DELETE FROM name_coverage; DELETE FROM paths; DELETE FROM semantic_occurrences; DELETE FROM semantic_meta; DELETE FROM semantic_inputs; UPDATE state SET value=value+1 WHERE key='generation';")?;
             db.execute(
                 "INSERT OR REPLACE INTO state VALUES('engine',?1)",
                 [fingerprint],
@@ -319,6 +322,7 @@ impl Index {
         )? > 0
         {
             db.execute_batch("BEGIN IMMEDIATE;
+                DELETE FROM context_refusals WHERE file_id IN (SELECT file_id FROM files WHERE dirty=1 AND stamp=0 AND len=0);
                 DELETE FROM context_summaries WHERE file_id IN (SELECT file_id FROM files WHERE dirty=1 AND stamp=0 AND len=0);
                 DELETE FROM occurrences WHERE file_id IN (SELECT file_id FROM files WHERE dirty=1 AND stamp=0 AND len=0);
                 DELETE FROM declarations WHERE file_id IN (SELECT file_id FROM files WHERE dirty=1 AND stamp=0 AND len=0);
@@ -344,6 +348,8 @@ impl Index {
             validated: HashMap::new(),
             validated_bytes: 0,
             request_cache: None,
+            prepared_refusals: HashMap::new(),
+            prepared_refusal_bytes: 0,
             overlay_trace: None,
         })
     }
@@ -662,6 +668,7 @@ impl Index {
             .as_ref()
             .map(|_| std::time::Instant::now());
         let file_id = Self::file_id(&tx, path)?;
+        tx.execute("DELETE FROM context_refusals WHERE file_id=?1", [file_id])?;
         tx.execute("DELETE FROM context_summaries WHERE file_id=?1", [file_id])?;
         tx.execute("DELETE FROM occurrences WHERE file_id=?1", [file_id])?;
         tx.execute("DELETE FROM declarations WHERE file_id=?1", [file_id])?;
@@ -750,6 +757,7 @@ impl Index {
             return Ok(());
         };
         let changed = tx.execute("DELETE FROM files WHERE file_id=?1", [file_id])?;
+        tx.execute("DELETE FROM context_refusals WHERE file_id=?1", [file_id])?;
         tx.execute("DELETE FROM context_summaries WHERE file_id=?1", [file_id])?;
         tx.execute("DELETE FROM occurrences WHERE file_id=?1", [file_id])?;
         tx.execute("DELETE FROM declarations WHERE file_id=?1", [file_id])?;
@@ -854,7 +862,31 @@ impl Index {
         }) {
             return Ok(Some(postcard::from_bytes(bytes)?));
         }
+        if let Some((expected, bytes)) = self
+            .prepared_refusals
+            .get(&(path.into(), context.id.clone()))
+        {
+            let current: Option<String> = self
+                .db
+                .query_row(
+                    "SELECT hash FROM files WHERE file_id=(SELECT id FROM paths WHERE path=?1)",
+                    [path],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if current.as_ref() == Some(expected) {
+                self.counters.index_hits += 1;
+                return Ok(Some(postcard::from_bytes(bytes)?));
+            }
+        }
         let bytes:Option<Vec<u8>>=self.db.query_row("SELECT s.parsed FROM context_summaries s JOIN files f ON f.file_id=s.file_id JOIN paths p ON p.id=f.file_id WHERE p.path=?1 AND s.context=?2 AND s.hash=f.hash",params![path,context.id],|r|r.get(0)).optional()?;
+        let bytes = if bytes.is_some() {
+            bytes
+        } else {
+            // This separate bounded table retains an explicit unavailable
+            // result, never a complete summary or a declaration-absence fact.
+            self.db.query_row("SELECT s.parsed FROM context_refusals s JOIN files f ON f.file_id=s.file_id JOIN paths p ON p.id=f.file_id WHERE p.path=?1 AND s.context=?2 AND s.hash=f.hash",params![path,context.id],|r|r.get::<_,Vec<u8>>(0)).optional()?
+        };
         if let Some(bytes) = bytes {
             self.counters.index_hits += 1;
             Ok(Some(postcard::from_bytes(&bytes)?))
@@ -938,6 +970,78 @@ impl Index {
             "File changed while contextual query was pending; retry: {path}"
         );
         self.parse_context(path, &source, context)
+    }
+    /// One bounded idle preparation result; unavailable analysis is not absence.
+    pub(crate) fn prepare_summary_in(
+        &mut self,
+        path: &str,
+        context: &SourceContext,
+        overlay: Option<&str>,
+    ) -> Result<bool> {
+        anyhow::ensure!(
+            !crate::foreground::is_active(),
+            "Source preparation is idle work"
+        );
+        let parsed = if let Some(source) = overlay {
+            self.materialize_overlay_in(path, source, context)?
+        } else {
+            self.parsed_in(path, context)?
+        };
+        let available = !(parsed.tokens.is_empty() && !parsed.supported);
+        // Every completed idle refusal is reusable within this process. This
+        // prevents foreground rereads of multi-MiB inputs after a time/RSS
+        // limit, without making a transient limit durable across restart.
+        if !available {
+            let bytes = postcard::to_allocvec(&parsed)?;
+            let hash: String = self.db.query_row(
+                "SELECT hash FROM files WHERE file_id=(SELECT id FROM paths WHERE path=?1)",
+                [path],
+                |r| r.get(0),
+            )?;
+            let charge = bytes.capacity() + path.len() + context.id.len() + hash.len() + 128;
+            if bytes.len() <= 64 * 1024 && charge <= 2 * 1024 * 1024 {
+                if self.prepared_refusals.len() >= 256
+                    || self.prepared_refusal_bytes + charge > 2 * 1024 * 1024
+                {
+                    self.prepared_refusals.clear();
+                    self.prepared_refusal_bytes = 0;
+                }
+                // Charging replacement entries again is conservative and keeps
+                // bookkeeping independent from source/context invalidation.
+                self.prepared_refusal_bytes += charge;
+                self.prepared_refusals
+                    .insert((path.into(), context.id.clone()), (hash, bytes));
+            }
+        }
+        // Time/RSS limits remain session-local; cancellation is never a result.
+        // Only deterministic guarded syntax refusals survive process restart;
+        // engine fingerprint, source hash and context bind each durable row.
+        if !available
+            && !parsed.reasons.is_empty()
+            && parsed.reasons.iter().all(|r| {
+                matches!(
+                    r.as_str(),
+                    "syntax-work-budget" | "syntax-node-budget" | "syntax-depth-budget"
+                )
+            })
+        {
+            let bytes = postcard::to_allocvec(&parsed)?;
+            if bytes.len() <= 64 * 1024 {
+                let tx = self.db.transaction()?;
+                tx.execute("INSERT OR REPLACE INTO context_refusals(file_id,context,hash,parsed) SELECT f.file_id,?2,f.hash,?3 FROM files f JOIN paths p ON p.id=f.file_id WHERE p.path=?1",params![path,context.id,bytes])?;
+                tx.execute("DELETE FROM context_refusals WHERE rowid NOT IN (SELECT rowid FROM context_refusals ORDER BY rowid DESC LIMIT 256)",[])?;
+                self.cancellation.check()?;
+                tx.commit()?;
+            }
+        }
+        Ok(available)
+    }
+    pub(crate) fn retry_prepared_refusals(&mut self) -> Result<()> {
+        self.prepared_refusals.clear();
+        self.prepared_refusal_bytes = 0;
+        self.db.execute_batch("DELETE FROM context_refusals; DELETE FROM answers; UPDATE state SET value=value+1 WHERE key='generation';")?;
+        self.invalidate_request_cache();
+        Ok(())
     }
     pub fn materialize_overlay_in(
         &mut self,
@@ -2522,6 +2626,119 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn nominal_prepared_transient_refusal_is_session_local_and_restart_retries() {
+        let dir = fixture_dir();
+        let path = dir.join("Shared.fs").to_string_lossy().into_owned();
+        fs::write(&path, "module Shared\nlet value = 1\n").unwrap();
+        let context = SourceContext::new("/A.fsproj", vec![], "", "", &[], true);
+        let mut index = Index::open(&dir.join("cache"), 1, 8 * 1024 * 1024).unwrap();
+        index.sync_disk(&path, true, false).unwrap();
+        {
+            let _budget = crate::document_budget::Scope::indexed(std::time::Duration::ZERO);
+            assert!(!index.prepare_summary_in(&path, &context, None).unwrap());
+        }
+        let parses = index.counters.files_parsed;
+        let refused = index.parsed_in(&path, &context).unwrap();
+        assert!(
+            require_analysis(&path, &refused).is_err(),
+            "Idle time refusal remains explicit until retry, not a second foreground parse"
+        );
+        assert_eq!(index.counters.files_parsed, parses);
+        drop(index);
+        let mut index = Index::open(&dir.join("cache"), 1, 8 * 1024 * 1024).unwrap();
+        index.sync_disk(&path, true, false).unwrap();
+        let parsed = index.parsed_in(&path, &context).unwrap();
+        let declaration = parsed
+            .declarations
+            .iter()
+            .find(|d| d.name == "value")
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(parsed.tokens[declaration.token].range()).unwrap(),
+            serde_json::json!({"start":{"line":1,"character":4},"end":{"line":1,"character":9}})
+        );
+        assert_eq!(
+            index.counters.files_parsed, 1,
+            "A transient refusal must not survive restart"
+        );
+        let retry_context = SourceContext::new("/Retry.fsproj", vec![], "", "", &[], true);
+        {
+            let _budget = crate::document_budget::Scope::indexed(std::time::Duration::ZERO);
+            assert!(!index
+                .prepare_summary_in(&path, &retry_context, None)
+                .unwrap());
+        }
+        let before = index.counters.files_parsed;
+        index.retry_prepared_refusals().unwrap();
+        let retried = index.parsed_in(&path, &retry_context).unwrap();
+        assert!(retried.declarations.iter().any(|d| d.name == "value"));
+        assert_eq!(
+            index.counters.files_parsed,
+            before + 1,
+            "Explicit force-index retries session refusals"
+        );
+        drop(index);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn nominal_prepared_refusal_is_reused_without_certifying_absence_and_invalidates() {
+        let dir = fixture_dir();
+        let path = dir.join("Shared.fs").to_string_lossy().into_owned();
+        let source = format!(
+            "module Shared\nlet broken = {}0{}\n",
+            "(".repeat(160),
+            ")".repeat(160)
+        );
+        fs::write(&path, &source).unwrap();
+        let context = SourceContext::new("/A.fsproj", vec![], "", "", &[], true);
+        let mut index = Index::open(&dir.join("cache"), 1, 8 * 1024 * 1024).unwrap();
+        index.sync_disk(&path, true, false).unwrap();
+        assert!(!index.prepare_summary_in(&path, &context, None).unwrap());
+        let parses = index.counters.files_parsed;
+        for _ in 0..2 {
+            index.begin_request();
+            let parsed = index.parsed_in(&path, &context).unwrap();
+            assert!(
+                require_analysis(&path, &parsed).is_err(),
+                "A retained refusal never proves an empty declaration domain"
+            );
+            index.end_request();
+        }
+        assert_eq!(
+            index.counters.files_parsed, parses,
+            "Idle refusal preparation must prevent repeated foreground full parses"
+        );
+        drop(index);
+        let mut index = Index::open(&dir.join("cache"), 1, 8 * 1024 * 1024).unwrap();
+        index.sync_disk(&path, true, false).unwrap();
+        assert!(!index.parsed_in(&path, &context).unwrap().supported);
+        assert_eq!(
+            index.counters.files_parsed, 0,
+            "Restart reuses only the matching source/context/revision refusal"
+        );
+        let other = SourceContext::new("/B.fsproj", vec!["B".into()], "", "", &[], true);
+        assert!(!index.parsed_in(&path, &other).unwrap().supported);
+        assert_eq!(
+            index.counters.files_parsed, 1,
+            "Distinct source instances must not borrow refusals"
+        );
+        let valid = "module Shared\nlet value = 1\n";
+        let parsed = index
+            .materialize_overlay_in(&path, valid, &context)
+            .unwrap();
+        let declaration = parsed
+            .declarations
+            .iter()
+            .find(|d| d.name == "value")
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(parsed.tokens[declaration.token].range()).unwrap(),
+            serde_json::json!({"start":{"line":1,"character":4},"end":{"line":1,"character":9}})
+        );
+        drop(index);
+        fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn contextual_summaries_keep_branch_identities_and_overlay_ownership() {
         let dir = fixture_dir();

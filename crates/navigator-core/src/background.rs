@@ -32,6 +32,10 @@ pub(crate) struct Background {
     files: usize,
     indexed: usize,
     reused: usize,
+    summary_project: usize,
+    summary_file: usize,
+    summaries_available: usize,
+    summaries_unavailable: usize,
     pub(crate) reason: Option<String>,
     pub(crate) context_job: Option<project::preparation::ValidationJob>,
     pub(crate) context_metrics: Option<project::preparation::Metrics>,
@@ -55,6 +59,10 @@ impl Default for Background {
             files: 0,
             indexed: 0,
             reused: 0,
+            summary_project: 0,
+            summary_file: 0,
+            summaries_available: 0,
+            summaries_unavailable: 0,
             reason: None,
             context_job: None,
             context_metrics: None,
@@ -70,7 +78,8 @@ impl Background {
             "filesIndexed":self.indexed,"filesReused":self.reused,"slices":self.slices,
             "generation":self.generation,"reason":self.reason,"modelProvisional":self.raw_model,
             "contextPreparation":self.context_job.as_ref().map(|job| json!({"kind":"evaluated-model","elapsedMicros":job.elapsed_micros()})),
-            "contextValidation":self.context_metrics})
+            "contextValidation":self.context_metrics,
+            "sourceSummaryPreparation":{"materialized":self.summaries_available,"unavailable":self.summaries_unavailable}})
     }
     fn changed(&mut self, root: &str) -> bool {
         let mut changed = self.overflow.swap(false, Ordering::AcqRel);
@@ -145,6 +154,10 @@ impl Workspace {
         self.background.context_job = None;
         self.background.scan = None;
         self.background.index_order = None;
+        self.background.summary_project = 0;
+        self.background.summary_file = 0;
+        self.background.summaries_available = 0;
+        self.background.summaries_unavailable = 0;
         if let Some(observation) = &mut self.demand_observation {
             observation.invalidate();
         }
@@ -174,6 +187,10 @@ impl Workspace {
         self.background.context_metrics = None;
         self.background.scan = None;
         self.background.index_order = None;
+        self.background.summary_project = 0;
+        self.background.summary_file = 0;
+        self.background.summaries_available = 0;
+        self.background.summaries_unavailable = 0;
         if let Some(observation) = &mut self.demand_observation {
             observation.invalidate();
         }
@@ -437,6 +454,49 @@ impl Workspace {
                 self.refresh_snapshot()?;
             }
         } else {
+            // Raw postings do not make contextual lookup cheap. Materialize one
+            // compilation instance per idle quantum, retaining the existing
+            // byte/work/time guards and never publishing a tree or source text.
+            // Raw provisional discovery still cannot prepare a certified domain.
+            if !self.background.raw_model && self.model.exact {
+                while let Some(project) = self.model.projects.get(self.background.summary_project) {
+                    let Some(path) = project.files.get(self.background.summary_file).cloned()
+                    else {
+                        self.background.summary_project += 1;
+                        self.background.summary_file = 0;
+                        continue;
+                    };
+                    let context = self
+                        .source_contexts
+                        .entry(project.path.clone())
+                        .or_insert_with(|| project.source_context())
+                        .clone();
+                    let before_generation = self.index.generation()?;
+                    let result = self.index.prepare_summary_in(
+                        &path,
+                        &context,
+                        self.overlays
+                            .get(&path)
+                            .map(|overlay| overlay.text.as_str()),
+                    );
+                    // Revalidation can discover disk changes after the raw
+                    // posting pass, even without a filesystem notification.
+                    if self.index.generation()? != before_generation {
+                        self.covered_names.clear();
+                        self.refresh_snapshot()?;
+                    }
+                    self.cancellation.check()?;
+                    match result {
+                        Ok(true) => {
+                            self.background.summaries_available += 1;
+                        }
+                        Err(error) if error.is::<cancellation::Cancelled>() => return Err(error),
+                        _ => self.background.summaries_unavailable += 1,
+                    }
+                    self.background.summary_file += 1;
+                    return Ok(());
+                }
+            }
             self.background.phase = if self.index_errors.is_empty() {
                 "ready"
             } else {
