@@ -5520,6 +5520,11 @@ mod tests {
         let (path, mut ws) = workspace(consumer);
         fs::write(path.join("Library.fs"), declaration).unwrap();
         fs::write(path.join("Main.fsproj"), "<Project><ItemGroup><Compile Include=\"Library.fs\"/><Compile Include=\"Main.fs\"/></ItemGroup></Project>").unwrap();
+        fs::write(
+            path.join("Added.fs"),
+            "module Added\nlet added input = input\n",
+        )
+        .unwrap();
         ws.ensure_model().unwrap();
         let mut models = json!({});
         for configuration in ["Debug", "Release"] {
@@ -5536,6 +5541,12 @@ mod tests {
             project["sourceMembership"] = json!([]);
             models[configuration] = model;
         }
+        models["Expanded"] = models["Debug"].clone();
+        models["Expanded"]["projects"][0]["configuration"] = json!("Expanded");
+        models["Expanded"]["projects"][0]["files"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(path.join("Added.fs")));
         models["Broken"] = models["Release"].clone();
         models["Broken"]["inputHashes"][0]["sha256"] = json!("0".repeat(64));
         let manifest = path.join("evaluations.json");
@@ -5591,6 +5602,156 @@ mod tests {
             .is_err());
         ws.set_cancellation(crate::cancellation::CancellationToken::new());
         check(&mut ws, 3);
+        // Explicit evaluation may change membership after idle indexing has
+        // reached ready. Every newly selected source must enter that work queue.
+        for _ in 0..20 {
+            ws.background_step(crate::cancellation::CancellationToken::new())
+                .unwrap();
+        }
+        assert_eq!(ws.background.phase, "ready");
+        for (configuration, count) in [("Expanded", 3), ("Debug", 2)] {
+            ws.dispatch(
+                "workspace/evaluate",
+                &json!({"configuration":configuration}),
+            )
+            .unwrap();
+            for _ in 0..20 {
+                ws.background_step(crate::cancellation::CancellationToken::new())
+                    .unwrap();
+            }
+            assert_eq!(ws.background.phase, "ready");
+            assert_eq!(
+                ws.index.count().unwrap(),
+                count,
+                "Ready must cover the newly adopted membership"
+            );
+            if configuration == "Expanded" {
+                let answer = ws
+                    .dispatch(
+                        "navigation/definition",
+                        &json!({"path":path.join("Added.fs"),"line":1,"character":18}),
+                    )
+                    .unwrap();
+                assert_eq!(answer["completeness"], "exact", "{answer}");
+                assert_eq!(
+                    answer["locations"],
+                    json!([{"uri":project::uri(path.join("Added.fs").to_str().unwrap()),"range":{"start":{"line":1,"character":10},"end":{"line":1,"character":15}}}])
+                );
+            }
+            check(&mut ws, 3);
+        }
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn document_metadata_project_edges_reintroduced_dirty_owner_keeps_postings() {
+        use sha2::{Digest, Sha256};
+        let consumer = "module Main\nopen First\nopen Later\nlet read (value:Tag) = value\n";
+        let (path, mut ws) = workspace(consumer);
+        fs::write(
+            path.join("First.fs"),
+            "module First\ntype Tag = { Value:int }\n",
+        )
+        .unwrap();
+        fs::write(path.join("Later.fs"), "module Later\nlet unrelated = 0\n").unwrap();
+        fs::write(path.join("Main.fsproj"), "<Project><ItemGroup><Compile Include=\"First.fs\"/><Compile Include=\"Later.fs\"/><Compile Include=\"Main.fs\"/></ItemGroup></Project>").unwrap();
+        certify_type_names(&path, &mut ws, json!({}));
+        let mut model = serde_json::to_value(&ws.model).unwrap();
+        model["completeness"] = json!("exact");
+        model["inputHashes"] = json!(["Main.fsproj","Certificate.dll"].iter().map(|name|json!({"path":path.join(name),"sha256":format!("{:x}",Sha256::digest(fs::read(path.join(name)).unwrap()))})).collect::<Vec<_>>());
+        model["projects"][0]["compilerArgs"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("--define:DEBUG"));
+        model["projects"][0]["membershipReusable"] = json!(true);
+        model["projects"][0]["sourceMembership"] = json!([]);
+        model["projects"][0]["environmentCertificate"] =
+            crate::project::environment::empty_certificate();
+        let mut excluded = model.clone();
+        excluded["projects"][0]["files"] = json!([path.join("First.fs"), path.join("Main.fs")]);
+        let mut broken = excluded.clone();
+        broken["inputHashes"][0]["sha256"] = json!("0".repeat(64));
+        let manifest = path.join("evaluations.json");
+        fs::write(
+            &manifest,
+            json!({"include":model,"exclude":excluded,"broken":broken}).to_string(),
+        )
+        .unwrap();
+        let helper = path.join("explicit-evaluator.py");
+        fs::write(&helper, "import json,sys\nr=json.loads(sys.stdin.readline())\nm=json.load(open(sys.argv[1]))[r['params']['configuration']]\nprint(json.dumps({'id':r['id'],'result':m}),flush=True)\n").unwrap();
+        ws.helper_path = Some("python3".into());
+        ws.helper_args = vec![
+            helper.to_string_lossy().into_owned(),
+            manifest.to_string_lossy().into_owned(),
+        ];
+        let dirty =
+            "module Later\n// unsaved declaration absent from disk\ntype Tag = { Value:int }\n";
+        ws.dispatch(
+            "document/open",
+            &json!({"path":path.join("Later.fs"),"version":7,"text":dirty}),
+        )
+        .unwrap();
+        let expected = json!([{"uri":project::uri(path.join("Later.fs").to_str().unwrap()),"range":{"start":{"line":2,"character":5},"end":{"line":2,"character":8}}}]);
+        for configuration in ["include", "exclude", "include", "broken"] {
+            let result = ws.dispatch(
+                "workspace/evaluate",
+                &json!({"configuration":configuration}),
+            );
+            if configuration == "broken" {
+                assert!(result.is_err());
+            } else {
+                result.unwrap();
+            }
+            let overlay = ws
+                .overlays
+                .get(path.join("Later.fs").to_str().unwrap())
+                .unwrap();
+            assert_eq!(overlay.version, 7);
+            assert_eq!(
+                overlay.source_hash,
+                blake3::hash(dirty.as_bytes()).to_hex().as_str()
+            );
+            if configuration != "exclude" {
+                let answer = query(&mut ws, &path, "navigation/definition", 3, 16);
+                assert_eq!(answer["completeness"], "exact", "{configuration}: {answer}");
+                assert_eq!(
+                    answer["locations"], expected,
+                    "{configuration}: acknowledged Later must shadow First: {answer}"
+                );
+            }
+        }
+        assert!(ws
+            .dispatch(
+                "navigation/definition",
+                &json!({"path":path.join("Later.fs"),"line":2,"character":5,"version":6})
+            )
+            .is_err());
+        ws.dispatch("document/close", &json!({"path":path.join("Later.fs")}))
+            .unwrap();
+        let closed = query(&mut ws, &path, "navigation/definition", 3, 16);
+        assert_eq!(closed["completeness"], "exact", "{closed}");
+        assert_eq!(
+            closed["locations"],
+            json!([{"uri":project::uri(path.join("First.fs").to_str().unwrap()),"range":{"start":{"line":1,"character":5},"end":{"line":1,"character":8}}}])
+        );
+        ws.dispatch(
+            "document/open",
+            &json!({"path":path.join("Later.fs"),"version":8,"text":dirty}),
+        )
+        .unwrap();
+        fs::write(path.join("Later.fs"), dirty).unwrap();
+        // The adapter releases a saved buffer through document/close.
+        ws.dispatch("document/close", &json!({"path":path.join("Later.fs")}))
+            .unwrap();
+        let saved = query(&mut ws, &path, "navigation/definition", 3, 16);
+        assert_eq!(saved["completeness"], "exact", "{saved}");
+        assert_eq!(saved["locations"], expected);
+        ws.dispatch("document/close", &json!({"path":path.join("Later.fs")}))
+            .unwrap();
+        let saved_closed = query(&mut ws, &path, "navigation/definition", 3, 16);
+        assert_eq!(saved_closed["completeness"], "exact", "{saved_closed}");
+        assert_eq!(saved_closed["locations"], expected);
         drop(ws);
         fs::remove_dir_all(path).unwrap();
     }
@@ -5611,6 +5772,12 @@ mod tests {
         ws.model.projects[1]
             .reference_bindings
             .push(json!({"path":extra,"identity":"Other","isWorkspace":false}));
+        ws.model.projects[1]
+            .assembly_references
+            .push(extra.to_string_lossy().into_owned());
+        ws.model.projects[1]
+            .compiler_args
+            .push(format!("-r:{}", extra.display()));
         let inventory = ws.builtin_path.clone().unwrap();
         let mut env: Value = serde_json::from_slice(&fs::read(&inventory).unwrap()).unwrap();
         env["referenceBindings"]
@@ -6904,6 +7071,13 @@ mod tests {
         fs::write(&assembly, b"closed fixture reference domain").unwrap();
         for project in &mut ws.model.projects {
             project.evaluation = "design-time-fsc-arguments".into();
+            project.assembly_references = vec![assembly.to_string_lossy().into_owned()];
+            project
+                .compiler_args
+                .retain(|arg| !arg.starts_with("-r:") && !arg.starts_with("--reference:"));
+            project
+                .compiler_args
+                .push(format!("-r:{}", assembly.display()));
             project.reference_bindings =
                 vec![json!({"path":assembly,"identity":"Certificate","isWorkspace":false})];
         }
@@ -6933,7 +7107,9 @@ mod tests {
             json!([{"kind":"namespace","sourceFullName":"System.Runtime.Serialization"}]);
         fs::write(inventory, env.to_string()).unwrap();
         ws.model.projects[0].evaluation = "design-time-fsc-arguments".into();
-        ws.model.projects[0].compiler_args = vec!["Earlier.fs".into(), "Main.fs".into()];
+        ws.model.projects[0]
+            .compiler_args
+            .extend(["Earlier.fs".into(), "Main.fs".into()]);
         ws.model.projects[0].membership_reusable = Some(true);
         for (version, competitor) in [(1, false), (2, true), (3, false)] {
             let source = if competitor {
@@ -7243,6 +7419,8 @@ mod tests {
         ws.model.projects[0].evaluation = "design-time-fsc-arguments".into();
         ws.model.projects[0].reference_bindings =
             vec![json!({"path":assembly,"identity":"External","isWorkspace":false})];
+        ws.model.projects[0].assembly_references = vec![assembly.to_string_lossy().into_owned()];
+        ws.model.projects[0].compiler_args = vec![format!("-r:{}", assembly.display())];
         let environment_path = path.join("environment.json");
         let environment = crate::certified_metadata_fixture(
             json!({"schemaVersion":1,"factsVersion":2,"kind":"builtin-environment","completeness":"exact","typeNameInventory":"all-external-type-declarations","certificateScope":"selected-reference-declaration-inventory","inputHashes":[{"path":assembly,"sha256":format!("{:x}",Sha256::digest(fs::read(&assembly).unwrap()))}],"referenceBindings":[{"path":assembly,"identity":"External"}],"workspaceAssemblies":[],"types":{},"patterns":{},"typeNames":{"Label":[{"identity":{"assemblyPath":assembly,"assemblyName":"External","fullName":"External.Label"},"sourceFullName":"External.Label","genericArity":0,"isAbbreviation":true,"isNominal":false}]}}),
@@ -7823,6 +8001,8 @@ mod tests {
         ws.model.projects[0].evaluation = "design-time-fsc-arguments".into();
         ws.model.projects[0].reference_bindings =
             vec![json!({"path":assembly,"identity":"External","isWorkspace":false})];
+        ws.model.projects[0].assembly_references = vec![assembly.to_string_lossy().into_owned()];
+        ws.model.projects[0].compiler_args = vec![format!("-r:{}", assembly.display())];
         let base = crate::certified_metadata_fixture(
             json!({"schemaVersion":1,"factsVersion":2,"kind":"builtin-environment","completeness":"exact","typeNameInventory":"all-external-type-declarations","scopeNameInventory":"all-external-namespace-and-module-declarations","termNameInventory":"all-external-expression-bindings","certificateScope":"selected-reference-declaration-inventory","inputHashes":[{"path":assembly,"sha256":format!("{:x}",Sha256::digest(fs::read(&assembly).unwrap()))}],"referenceBindings":[{"path":assembly,"identity":"External"}],"workspaceAssemblies":[],"types":{},"patterns":{},"typeNames":{},"scopeNames":{"String":[{"kind":"module","sourceFullName":"Microsoft.FSharp.Core.String","enclosingScope":"Microsoft.FSharp.Core","autoOpen":false,"qualifiedOnly":true}]},"termNames":{"System":[{"kind":"enumCase","sourceFullName":"Unrelated.Mode.System","declaringScope":"Unrelated.Mode","enclosingScope":"Unrelated","qualifiedOnly":false}]},"assemblyAutoOpens":[{"modulePath":"Microsoft.FSharp.Core"}]}),
         );
@@ -8340,6 +8520,9 @@ mod tests {
             ws.model.projects[0].evaluation = "design-time-fsc-arguments".into();
             ws.model.projects[0].reference_bindings =
                 vec![json!({"path":assembly,"identity":"External","isWorkspace":false})];
+            ws.model.projects[0].assembly_references =
+                vec![assembly.to_string_lossy().into_owned()];
+            ws.model.projects[0].compiler_args = vec![format!("-r:{}", assembly.display())];
             let mut entry = json!({"identity":{"assemblyPath":assembly,"assemblyName":"External","fullName":"External.PlainAttribute"},"sourceFullName":"External.PlainAttribute","genericArity":0,"isAbbreviation":false});
             if let Some(nominal) = nominal {
                 entry["isNominal"] = json!(nominal);

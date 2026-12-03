@@ -612,7 +612,6 @@ impl Workspace {
             model
         };
         self.install_model(model)?;
-        self.finish_explicit_discovery();
         self.model_load_micros += started.elapsed().as_micros() as u64;
         Ok(())
     }
@@ -737,7 +736,16 @@ impl Workspace {
         // Clearing durable answers before adoption is safe even if a database
         // operation fails: it only withdraws reusable facts from the old model.
         self.index.db.execute("DELETE FROM answers", [])?;
-        self.index.retain_paths(&model.files)?;
+        // An acknowledged buffer remains authoritative even while excluded
+        // from this model. Keep its name postings with its bytes so a later
+        // adoption cannot mistake a skipped dirty file for export absence.
+        let retained = model
+            .files
+            .iter()
+            .chain(self.overlays.keys())
+            .cloned()
+            .collect::<Vec<_>>();
+        self.index.retain_paths(&retained)?;
         self.cancellation.check()?;
         self.model = model;
         self.background.context_job = None;
@@ -763,6 +771,7 @@ impl Workspace {
         self.refresh_context()?;
         self.refresh_snapshot()?;
         self.model_loaded = true;
+        self.finish_explicit_discovery();
         Ok(())
     }
     fn ensure_import_selection(&mut self) -> Result<()> {
@@ -6411,6 +6420,8 @@ mod integration_tests {
         ws.model.projects[0].evaluation = "design-time-fsc-arguments".into();
         ws.model.projects[0].reference_bindings =
             vec![json!({"path":assembly,"identity":"Reference","isWorkspace":false})];
+        ws.model.projects[0].assembly_references = vec![assembly.to_string_lossy().into_owned()];
+        ws.model.projects[0].compiler_args = vec![format!("-r:{}", assembly.display())];
         let environment = path.join("environment.json");
         fs::write(&environment,crate::certified_metadata_fixture(json!({"schemaVersion":1,"factsVersion":2,"kind":"builtin-environment","completeness":"exact","typeNameInventory":"all-external-type-declarations","scopeNameInventory":"all-external-namespace-and-module-declarations","termNameInventory":"all-external-expression-bindings","scopeNames":{},"termNames":{},"assemblyAutoOpens":[],"certificateScope":"selected-reference-declaration-inventory","inputHashes":[{"path":assembly,"sha256":format!("{:x}",Sha256::digest(fs::read(&assembly).unwrap()))}],"referenceBindings":[{"path":assembly,"identity":"Reference"}],"workspaceAssemblies":[],"types":{},"patterns":{},"typeNames":{"ExternalLibrary":[{"identity":{"assemblyPath":assembly,"assemblyName":"Reference","fullName":"ExternalLibrary"},"sourceFullName":"ExternalLibrary","genericArity":0,"isAbbreviation":false,"isNominal":true}]}})).to_string()).unwrap();
         ws.builtin_path = Some(environment.to_string_lossy().into_owned());

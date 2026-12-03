@@ -140,3 +140,20 @@ path traversal and order independence. Initial unadopted results and rejection
 controls remain incomplete results, not successful navigation observations.
 Actual source adoption, the full construct/reference matrix and packaged editor
 behavior require separate validation under the exact preparation environment.
+
+Adoption also resets background source-index order and counts. A completed old
+queue cannot certify newly selected files as indexed. Open buffers keep their
+name postings even while excluded from a model, so reintroducing a dirty file
+cannot turn its missing index row into export absence. The regression includes
+an include/exclude/include sequence where a later dirty type must shadow an
+earlier saved type, a failed evaluation that keeps the prior target, stale
+version rejection and save/close transitions. The separate membership regression
+checks two-to-three-to-two source transitions and the newly included binder.
+
+For both legacy and versioned metadata applicability, the ordered effective
+reference vector is derived from the actual compiler arguments. Relative paths
+are normalized against the project directory; repeated normalized paths keep
+their first occurrence. The model vector must match that sequence and its
+binding rows must cover exactly those paths. Distinct paths are not collapsed
+by assembly identity. Reordered copied fields, omitted arguments and different
+compiler/binding selections are rejection controls, not navigation successes.

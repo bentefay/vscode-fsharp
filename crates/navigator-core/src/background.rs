@@ -149,6 +149,11 @@ impl Workspace {
             observation.invalidate();
         }
         self.background.indexed = 0;
+        self.background.reused = 0;
+        self.background.files = self.model.files.len();
+        self.background.projects = self.model.projects.len();
+        self.background.reason = None;
+        self.background.context_metrics = None;
         if self.background.requested {
             self.background.phase = "indexing";
         }

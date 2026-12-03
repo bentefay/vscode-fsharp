@@ -53,15 +53,20 @@ def main():
                         report['lifecycle'].append({'epoch': epoch, 'method': 'workspace/index', 'response': stats, 'cost': cost})
                         if 'error' in stats:
                             raise RuntimeError('Native context import refused: ' + json.dumps(stats['error']))
-                    else:
-                        deadline = time.monotonic() + 90
-                        while True:
-                            stats, cost = session.call('workspace/stats', {})
-                            background = stats.get('result', {}).get('background', {})
-                            if background.get('phase') == 'ready': break
-                            if background.get('phase') in ['error', 'limited'] or time.monotonic() > deadline:
-                                raise RuntimeError('Context readiness did not complete: ' + json.dumps(stats))
-                            time.sleep(.1)
+                    # Explicit indexing returns independently of the idle
+                    # indexer's status. Preserve the actual readiness barrier
+                    # for both prepared and raw contexts before naming a state.
+                    deadline = time.monotonic() + 90
+                    while True:
+                        stats, cost = session.call('workspace/stats', {})
+                        background = stats.get('result', {}).get('background', {})
+                        if (background.get('phase') == 'ready'
+                                and background.get('discoveryComplete')
+                                and background.get('indexComplete')):
+                            break
+                        if background.get('phase') in ['error', 'limited'] or time.monotonic() > deadline:
+                            raise RuntimeError('Context readiness did not complete: ' + json.dumps(stats))
+                        time.sleep(.1)
                     report['lifecycle'].append({'epoch': epoch, 'state': state, 'stats': stats, 'cost': cost})
                 for case in manifest['cases']:
                     query = case['query']

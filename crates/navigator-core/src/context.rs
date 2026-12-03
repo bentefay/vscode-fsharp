@@ -110,6 +110,24 @@ impl SourceContext {
     }
 }
 impl Project {
+    /// Effective references preserve Fsc argument order. Normalize paths and
+    /// keep the first occurrence of a repeated path, as explicit preparation
+    /// does; distinct physical aliases are never merged by assembly spelling.
+    pub(crate) fn ordered_compiler_references(&self) -> Vec<String> {
+        let directory = std::path::Path::new(&self.path)
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new(""));
+        let mut seen = HashSet::new();
+        self.compiler_args
+            .iter()
+            .filter_map(|arg| {
+                arg.strip_prefix("-r:")
+                    .or_else(|| arg.strip_prefix("--reference:"))
+            })
+            .map(|path| project::normalize(directory.join(path.trim().trim_matches('"'))))
+            .filter(|path| seen.insert(path.clone()))
+            .collect()
+    }
     pub fn source_context(&self) -> SourceContext {
         let mut defines = self.defines.clone();
         // Match the foreground F# editor environment, not command-line build.
@@ -146,6 +164,25 @@ impl Model {
     /// project. Versioned ownership uses evaluated outputs and explicit edge
     /// provenance, never assembly names or directory/basename guesses.
     pub(crate) fn assembly_ownership_complete(&self) -> bool {
+        // This is shared by legacy and versioned inventories: copied binding
+        // rows cannot certify a different compiler selection or its ordering.
+        for project in &self.projects {
+            if project.ordered_compiler_references() != project.assembly_references {
+                return false;
+            }
+            let mut bound = HashSet::new();
+            for binding in &project.reference_bindings {
+                let Some(path) = binding["path"].as_str() else {
+                    return false;
+                };
+                if !project.assembly_references.iter().any(|p| p == path) || !bound.insert(path) {
+                    return false;
+                }
+            }
+            if bound.len() != project.assembly_references.len() {
+                return false;
+            }
+        }
         let represented = self
             .projects
             .iter()
@@ -186,30 +223,6 @@ impl Model {
                 return false;
             };
             let selected = project.assembly_references.iter().collect::<HashSet<_>>();
-            let directory = std::path::Path::new(&project.path)
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new(""));
-            let compiler_references = project
-                .compiler_args
-                .iter()
-                .filter_map(|arg| {
-                    arg.strip_prefix("-r:")
-                        .or_else(|| arg.strip_prefix("--reference:"))
-                })
-                .map(|path| crate::project::normalize(directory.join(path.trim_matches('"'))))
-                .collect::<HashSet<_>>();
-            if selected.len() != project.assembly_references.len()
-                || selected.len() != project.reference_bindings.len()
-            {
-                return false;
-            }
-            if compiler_references.len() != selected.len()
-                || selected
-                    .iter()
-                    .any(|p| !compiler_references.contains(p.as_str()))
-            {
-                return false;
-            }
             let mut bound = HashSet::new();
             for binding in &project.reference_bindings {
                 let (Some(path), Some(workspace)) =
@@ -458,6 +471,43 @@ impl Model {
 mod assembly_ownership_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn foreign_project_metadata_ordered_compiler_references_are_authoritative() {
+        let mut model: Model = serde_json::from_value(json!({"root":"/","files":[],"exact":true,"diagnostics":[],"assemblyOwnershipVersion":1,
+            "projects":[{"path":"/Caller.fsproj","name":"Caller","files":[],"sourceAssemblyPaths":["/Caller.dll"],"compilerArgs":["-r:/A.dll","--reference:/B.dll"],"assemblyReferences":["/A.dll","/B.dll"],"referenceBindings":[{"path":"/A.dll","identity":"A","isWorkspace":false},{"path":"/B.dll","identity":"B","isWorkspace":false}]}]})).unwrap();
+        model.origin = project::ModelOrigin::Evaluated;
+        for version in [Some(1), None] {
+            model.assembly_ownership_version = version;
+            assert!(model.assembly_ownership_complete());
+            for fault in ["order", "args-mismatch", "omitted-args", "binding-mismatch"] {
+                let mut changed = model.clone();
+                match fault {
+                    "order" => changed.projects[0].assembly_references.reverse(),
+                    "args-mismatch" => {
+                        changed.projects[0].compiler_args[1] = "-r:/Unselected.dll".into()
+                    }
+                    "omitted-args" => changed.projects[0].compiler_args.clear(),
+                    "binding-mismatch" => {
+                        changed.projects[0].reference_bindings[1]["path"] = json!("/Unselected.dll")
+                    }
+                    _ => unreachable!(),
+                }
+                assert!(
+                    !changed.assembly_ownership_complete(),
+                    "{version:?}: {fault} duplicated fields cannot replace the compiler selection"
+                );
+            }
+            let mut duplicate = model.clone();
+            duplicate.projects[0]
+                .compiler_args
+                .extend(["-r:\"./A.dll\"".into(), "--reference:/B.dll".into()]);
+            assert!(
+                duplicate.assembly_ownership_complete(),
+                "Normalized duplicate arguments retain their first occurrence without reordering"
+            );
+        }
+    }
 
     #[test]
     fn foreign_project_metadata_source_exclusions_require_unique_reachable_outputs() {
