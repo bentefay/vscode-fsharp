@@ -1084,7 +1084,10 @@ impl Workspace {
                     && u.start == parsed.tokens[token].start
                     && u.reason == "Uppercase pattern requires constructor/literal lookup"
         });
+        // Argument labels belong to the callee's formal-parameter namespace.
+        // A declined call-argument proof must never become an ordinary export.
         if !self.proof_step(depth)
+            || parsed.possible_named_argument(token)
             || !supported_use
             || !self.context_exact(path)
             || self.ambiguous_instance(path)
@@ -6047,6 +6050,42 @@ mod tests {
             answer["completeness"], "exact",
             "A lexical receiver is not a module owner: {answer}"
         );
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn ordered_source_named_argument_role_never_becomes_an_opened_value() {
+        let source = "module Consumer\nopen First\ntype C =\n    static member M(value:int) = value\nlet result = C.M(value=1)\n";
+        let (path, mut ws) =
+            ordered_source_fixture(source, &[("Data.fs", "module First\nlet value = 0\n")]);
+        for phase in 0..3 {
+            let text = if phase == 1 {
+                format!("// dirty shift\n{source}")
+            } else {
+                source.to_owned()
+            };
+            if phase == 1 {
+                ws.dispatch(
+                    "document/change",
+                    &json!({"path":path.join("Main.fs"),"version":2,"text":text}),
+                )
+                .unwrap();
+            } else if phase == 2 {
+                drop(ws);
+                ws = Workspace::open(&json!({"root":path})).unwrap();
+                certify_type_names(&path, &mut ws, json!({}));
+            }
+            let line = if phase == 1 { 5 } else { 4 };
+            let answer = query(&mut ws, &path, "navigation/definition", line, 17);
+            assert_ne!(
+                answer["completeness"], "exact",
+                "{phase}: an unresolved argument label is not First.value: {answer}"
+            );
+            assert!(
+                answer["locations"].as_array().unwrap().is_empty(),
+                "{answer}"
+            );
+        }
         drop(ws);
         fs::remove_dir_all(path).unwrap();
     }
