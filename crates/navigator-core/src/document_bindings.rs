@@ -74,6 +74,7 @@ fn record_member_target(
     let mut owner = None;
     let mut record_constraints = Vec::new();
     let mut joined = false;
+    let mut copied_record = false;
     let mut steps = 0;
     while let Some(fact) = pending.pop() {
         cancellation.check()?;
@@ -119,6 +120,7 @@ fn record_member_target(
             }
             TypeSource::Record { fields, copy } => {
                 if let Some(token) = copy {
+                    copied_record = true;
                     pending.push(TypeSource::Alias { token });
                 } else {
                     record_constraints.push(fields);
@@ -149,7 +151,7 @@ fn record_member_target(
                     };
                     let Some(record) = parsed.record_types.iter().find(|r| {
                         let t = &parsed.tokens[r.token];
-                        r.kind == "record"
+                        matches!(r.kind.as_str(), "record" | "class")
                             && t.line == answer.declaration.start.line
                             && t.column == answer.declaration.start.character
                             && t.end_column == answer.declaration.end.character
@@ -164,12 +166,42 @@ fn record_member_target(
                 }
                 owner = Some(resolved);
             }
-            _ => return Ok(None),
+            TypeSource::FunctionResult { function, .. } => {
+                // A call result gets a nominal owner here only when the
+                // source definition route identifies the head as the class
+                // itself. An ordinary function target cannot match a type head.
+                pending.push(TypeSource::Named {
+                    token: function,
+                    name: parsed.tokens[function].text.clone(),
+                });
+            }
         }
     }
     let Some(record) = parsed.record_types.iter().find(|r| Some(r.token) == owner) else {
         return Ok(None);
     };
+    if record.kind == "class" {
+        let name = &parsed.tokens[token].text;
+        if copied_record
+            || !record_constraints.is_empty()
+            || record.base_type.is_some()
+            || record.blocked_members.contains(name)
+        {
+            return Ok(None);
+        }
+        let fields = record
+            .fields
+            .iter()
+            .filter(|f| &f.name == name)
+            .collect::<Vec<_>>();
+        return Ok((fields.len() == 1
+            && fields[0].kind == "property"
+            && fields[0].declared_accessibility == "public"
+            && !parsed.method_declarations.iter().any(|m| {
+                m.owner == record.name && &m.name == name && m.token != fields[0].token
+            }))
+        .then(|| fields[0].token));
+    }
     // A fresh record branch is constrained by the positively resolved nominal
     // owner from another branch. Require the complete unqualified field set;
     // a unique spelling alone cannot choose an owner.
@@ -422,6 +454,35 @@ mod tests {
                 range: expected
             }]
         );
+    }
+    #[test]
+    fn document_class_property_does_not_promote_private_or_method_members() {
+        for member in [
+            "member private _.Count = 1",
+            "member _.Count(value:int) = value",
+        ] {
+            let source=format!("module M\ntype private Box() =\n    {member}\nlet read () =\n    let box = Box()\n    box.Count\n");
+            assert!(query(
+                Snapshot {
+                    uri: "file:///Main.fs",
+                    source: &source,
+                    version: 1,
+                    source_hash: "test"
+                },
+                Position {
+                    line: 5,
+                    character: 8
+                },
+                Operation::Definition,
+                &CancellationToken::new()
+            )
+            .unwrap()
+            .is_none());
+        }
+    }
+    #[test]
+    fn document_class_property_uses_proven_local_constructor_owner() {
+        definition("module M\ntype private Box() =\n    member _.Count = 1\nlet read () =\n    let box = Box()\n    box.Count\n", Position { line:5,character:8 }, Range { start: Position { line:2,character:13 }, end: Position { line:2,character:18 } });
     }
     #[test]
     fn document_match_fresh_record_uses_other_branch_owner_constraint() {

@@ -5123,6 +5123,7 @@ impl Extractor<'_> {
                         type_name: ty.as_ref().map(|x| x.0.clone()),
                         type_token: ty.map(|x| x.1),
                         accessibility: visibility.into(),
+                        declared_accessibility: visibility.into(),
                     });
                 }
             } else if child.kind() == "method_or_prop_defn" {
@@ -5187,6 +5188,8 @@ impl Extractor<'_> {
                                 type_name: ty.as_ref().map(|x| x.0.clone()),
                                 type_token: ty.map(|x| x.1),
                                 accessibility: declaration_accessibility(child, self.source).into(),
+                                declared_accessibility: member_accessibility(child, self.source)
+                                    .into(),
                             });
                         }
                     }
@@ -5229,6 +5232,11 @@ impl Extractor<'_> {
                                     type_token: ty.map(|x| x.1),
                                     accessibility: declaration_accessibility(child, self.source)
                                         .into(),
+                                    declared_accessibility: member_accessibility(
+                                        child,
+                                        self.source,
+                                    )
+                                    .into(),
                                 });
                                 self.non_value.insert(field_token);
                             }
@@ -5269,6 +5277,11 @@ impl Extractor<'_> {
                                     kind: "abstract-property".into(),
                                     type_name: Some(type_name),
                                     type_token: Some(type_token),
+                                    declared_accessibility: member_accessibility(
+                                        signature,
+                                        self.source,
+                                    )
+                                    .into(),
                                     accessibility: declaration_accessibility(
                                         signature,
                                         self.source,
@@ -5479,6 +5492,36 @@ fn header_accessibility(node: Node<'_>, source: &str) -> Option<&'static str> {
     None
 }
 
+fn member_accessibility(mut node: Node<'_>, source: &str) -> &'static str {
+    let mut visibility = "public";
+    loop {
+        if matches!(
+            node.kind(),
+            "anon_type_defn"
+                | "record_type_defn"
+                | "type_definition"
+                | "named_module"
+                | "module_defn"
+                | "namespace"
+        ) {
+            return visibility;
+        }
+        if matches!(
+            node.kind(),
+            "member_defn" | "method_or_prop_defn" | "member_signature"
+        ) {
+            match header_accessibility(node, source) {
+                Some("private") => return "private",
+                Some("internal") => visibility = "internal",
+                _ => {}
+            }
+        }
+        let Some(parent) = node.parent() else {
+            return visibility;
+        };
+        node = parent;
+    }
+}
 fn declaration_accessibility(mut node: Node<'_>, source: &str) -> &'static str {
     let mut visibility = "public";
     loop {

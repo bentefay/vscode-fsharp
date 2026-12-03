@@ -9,6 +9,7 @@ struct Environment<'a> {
     modules: BTreeMap<String, Rc<Environment<'a>>>,
     values: BTreeMap<String, Node<'a>>,
     active_cases: BTreeMap<String, Node<'a>>,
+    constructors: BTreeMap<String, Node<'a>>,
     module_heads: BTreeMap<String, Node<'a>>,
     owners: BTreeMap<String, Rc<Environment<'a>>>,
     fields: BTreeMap<String, Node<'a>>,
@@ -20,6 +21,7 @@ enum Role {
     Type,
     Value,
     Pattern,
+    Constructor,
     Module,
     Field,
     RecordField,
@@ -68,6 +70,11 @@ fn resolve<'a>(
         return match role {
             Role::Type => env.types.get(&(name, arity)).copied(),
             Role::Value => env.values.get(&name).copied(),
+            Role::Constructor => env
+                .values
+                .get(&name)
+                .or_else(|| env.constructors.get(&name))
+                .copied(),
             Role::Pattern => env
                 .active_cases
                 .get(&name)
@@ -210,6 +217,22 @@ fn value_use(selected: Node<'_>, source: &str) -> Option<(Vec<String>, Role)> {
     }
     if owner.kind() == "identifier_pattern" && role == Role::Value {
         role = Role::Pattern;
+    }
+    if role == Role::Value
+        && owner.kind() == "application_expression"
+        && children(owner)
+            .first()
+            .is_some_and(|n| n.id() == parent.id())
+    {
+        // An explicit `new` has different value/type precedence. This path is
+        // only the ordinary source constructor application form.
+        if owner
+            .parent()
+            .is_some_and(|n| n.kind() == "prefixed_expression" && token(n, "new"))
+        {
+            return None;
+        }
+        role = Role::Constructor;
     }
     Some((path, role))
 }
@@ -511,6 +534,7 @@ fn scope<'a>(
                     visible.modules.extend(target.modules.clone());
                     visible.values.extend(target.values.clone());
                     visible.active_cases.extend(target.active_cases.clone());
+                    visible.constructors.extend(target.constructors.clone());
                     for name in target.values.keys() {
                         visible.active_cases.remove(name);
                     }
@@ -534,6 +558,19 @@ fn scope<'a>(
                     // or export a misleadingly empty module in that case.
                     let (name, count, target, public) = type_head(declaration, work.source)?;
                     visible.types.insert((name.clone(), count), target);
+                    visible.constructors.remove(&name);
+                    exported.constructors.remove(&name);
+                    if declaration.kind() == "anon_type_defn"
+                        && count == 0
+                        && children(declaration)
+                            .iter()
+                            .any(|n| n.kind() == "primary_constr_args")
+                    {
+                        visible.constructors.insert(name.clone(), target);
+                        if public {
+                            exported.constructors.insert(name.clone(), target);
+                        }
+                    }
                     if public {
                         exported.types.insert((name.clone(), count), target);
                     }
@@ -888,6 +925,15 @@ mod tests {
     }
 
     #[test]
+    fn document_local_constructor_head_resolves_declared_class() {
+        check(
+            "module M\ntype «Class»() = class end\nlet x = §Class()\n",
+            true,
+        );
+        check("module M\nopen External\ntype private «Counter»() = class end\nlet create () = §Counter()\n", true);
+        check("module M\ntype private «Counter»() = class end\nopen External\nlet create () = §Counter()\n", false);
+    }
+    #[test]
     fn document_module_alias_qualifier_has_identity_without_export_inventory() {
         check("module M\nmodule «Alias» = External.Service\nlet make (input:§Alias.IClient) = input\n", true);
         check("module M\nmodule «Alias» = External.Service\nopen Unknown\nlet make (input:§Alias.IClient) = input\n", false);
@@ -913,7 +959,6 @@ mod tests {
             "module M\nmodule Types =\n    type «Id» = int\nlet f (x:§Id) = x\n",
             "module M\ntype «Box»<'a> = { Value:'a }\nlet f (x:§Box) = x\n",
             "module M\ntype «Id» = int\nlet Id = 1\nlet x = §Id\n",
-            "module M\ntype «Class»() = class end\nlet x = §Class()\n",
             "module M\nlet f (x:§Id) = x\ntype «Id» = int\n",
             "module M\nmodule Outer =\n    type «Id» = int\n    [<AutoOpen>]\n    module Inner =\n        type Id = string\nopen Outer\nlet f (x:§Id) = x\n",
             "module M\nmodule Outer =\n    type private «Id» = int\nlet f (x:Outer.§Id) = x\n",

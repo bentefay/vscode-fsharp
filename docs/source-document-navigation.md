@@ -35,6 +35,11 @@ Recursive module/namespace
 uncertainty remains a barrier for module values, while the document route can
 discharge that specific barrier for independently scoped local binders and
 explicit anonymous-record annotations.
+Ordinary applications of declared nongeneric source classes identify constructor
+heads. A proven local class owner can identify its public instance property when
+there is no base-type or competing-member ambiguity. Member-local accessibility
+is recorded separately from the enclosing type's effective visibility. This
+does not establish method overload selection or complete property references.
 
 Local operator aliases and ordinary operator functions can also carry a closed
 continuation certificate from the shared syntax summary. The collector classifies

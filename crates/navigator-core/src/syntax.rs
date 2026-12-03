@@ -126,6 +126,9 @@ pub struct RecordField {
     pub type_name: Option<String>,
     pub type_token: Option<usize>,
     pub accessibility: String,
+    /// Member-local visibility, excluding the enclosing type/module boundary.
+    #[serde(default)]
+    pub declared_accessibility: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RecordType {
