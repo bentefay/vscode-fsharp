@@ -71,6 +71,42 @@ pub(crate) fn is_active() -> bool {
 pub(crate) fn check() -> Result<()> {
     charge(|_| {})
 }
+/// Charged work, including the operation refused at the boundary. These are
+/// request-local counters, not completed I/O, elapsed time or a process RSS cap.
+pub(crate) fn diagnostics() -> serde_json::Value {
+    let Some(budget) = CURRENT.get() else {
+        return serde_json::Value::Null;
+    };
+    let rows = [
+        ("entries", budget.entries as u64, MAX_ENTRIES as u64),
+        ("sourceReads", budget.reads as u64, MAX_READS as u64),
+        ("sourceBytes", budget.bytes, MAX_BYTES),
+        ("parses", budget.parses as u64, MAX_PARSES as u64),
+        (
+            "certificateBytes",
+            budget.certificate_bytes,
+            MAX_CERTIFICATE_BYTES,
+        ),
+        (
+            "certificateVisits",
+            budget.certificate_visits as u64,
+            MAX_CERTIFICATE_VISITS as u64,
+        ),
+    ];
+    let mut result = serde_json::Map::new();
+    let mut limits = serde_json::Map::new();
+    let mut exhausted = Vec::new();
+    for (name, value, limit) in rows {
+        result.insert(name.into(), value.into());
+        limits.insert(name.into(), limit.into());
+        if value > limit {
+            exhausted.push(name);
+        }
+    }
+    result.insert("limits".into(), limits.into());
+    result.insert("exhaustedBy".into(), serde_json::json!(exhausted));
+    result.into()
+}
 pub(crate) fn entries(count: usize) -> Result<()> {
     charge(|budget| budget.entries = budget.entries.saturating_add(count))
 }

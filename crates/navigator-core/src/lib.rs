@@ -1294,6 +1294,7 @@ impl Workspace {
                         limit.to_string()
                     };
                     let mut unavailable = self.empty(method == "navigation/hover", &reason);
+                    unavailable["foregroundWork"] = foreground::diagnostics();
                     self.attach_source_candidates(&mut unavailable);
                     unavailable["background"] = self.background.status();
                     let version = self.overlays.get(&path_param(p)?).map(|o| o.version);
@@ -5181,6 +5182,18 @@ mod integration_tests {
             "{ready}"
         );
         assert_eq!(ready["candidateCompleteness"], "incomplete");
+        assert!(
+            ready["foregroundWork"]["sourceBytes"]
+                .as_u64()
+                .is_some_and(|n| n > 4 * 1024 * 1024),
+            "{ready}"
+        );
+        assert!(
+            ready["foregroundWork"]["exhaustedBy"]
+                .as_array()
+                .is_some_and(|limits| limits.contains(&json!("sourceBytes"))),
+            "{ready}"
+        );
         assert_eq!(ready["version"], 1);
         assert_eq!(ready["candidates"], pending["candidates"]);
         assert_eq!(ready["candidates"].as_array().unwrap().len(), 2);

@@ -34,3 +34,12 @@ primitive shadowing, accessibility, inheritance, unsupported overloads,
 current unsaved versions, shifted target ranges, stale versions, close and restart.
 Actual project adoption and editor navigation require their separate packaged
 source gates; generic fixture success does not establish application coverage.
+
+Foreground-limit refusals include `foregroundWork`: request-local charged
+entries, source reads/bytes, parses and certificate reads/visits, their unchanged
+limits, and `exhaustedBy`. Charges include the work refused at a boundary; they
+are not completed I/O, timing or RSS measurements. This separates source proof
+preparation from project-certificate validation when an indexed workspace is
+ready but a requested binding still cannot be completed within its allowance.
+The existing candidate-limit regressions preserve authored target ranges and
+incomplete labels while checking the source-byte exhaustion evidence.
