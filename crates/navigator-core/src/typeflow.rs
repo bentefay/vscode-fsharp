@@ -1512,8 +1512,66 @@ impl Workspace {
         Ok(Some(case.clone()))
     }
 
+    // Capture a simple open of a completed child module in this lexical scope.
+    // The local module declaration shadows earlier imports; any later import,
+    // abbreviation, replacement or implicit module export remains a blocker.
+    // This proves a particular source module, not absence in provider domains.
+    fn captured_local_case_open(
+        &mut self,
+        path: &str,
+        parsed: &ParsedFile,
+        constructor: usize,
+        case: &crate::syntax::PatternDeclaration,
+    ) -> Result<Option<usize>> {
+        let current = parsed.module_at(constructor).unwrap_or("");
+        let Some(name) = case.module.strip_prefix(&format!("{current}.")) else {
+            return Ok(None);
+        };
+        if name.is_empty() || name.contains('.') || !case.top_level {
+            return Ok(None);
+        }
+        let offset = parsed.tokens[constructor].start;
+        let modules = parsed
+            .modules
+            .iter()
+            .filter(|m| m.name == case.module && m.start < offset)
+            .collect::<Vec<_>>();
+        let [module] = modules.as_slice() else {
+            return Ok(None);
+        };
+        if !(module.start <= case.scope_start
+            && case.scope_start < module.end
+            && module.end <= offset)
+        {
+            return Ok(None);
+        }
+        let imports = self.effective_imports_since(path, parsed, constructor, module.start)?;
+        let active = imports
+            .iter()
+            .filter(|o| module.start < o.offset && o.offset < offset && offset < o.scope_end)
+            .collect::<Vec<_>>();
+        let [open] = active.as_slice() else {
+            return Ok(None);
+        };
+        if open.name != name || open.offset < module.end
+            || parsed.aliases.iter().any(|a| a.name == name && a.offset < open.offset && open.offset < a.scope_end)
+            || parsed.nominal_declarations.iter().any(|d| d.name == case.module && module.start <= d.start && d.start < offset)
+            || parsed.declarations.iter().chain(&parsed.potential_bindings).any(|d| d.name == name && module.start <= d.visible_start && d.visible_start < open.offset && open.offset < d.scope_end)
+            || parsed.attributes.iter().any(|a| a.owner_kind == "module" && (a.owner == case.module || a.owner.starts_with(&format!("{}.", case.module))))
+            // A module's own later opens/uncertain exports must not silently
+            // change the selected case. Nested unrelated lexical imports do
+            // not escape, but are conservatively outside this small envelope.
+            || parsed.opens.iter().any(|o| case.scope_start < o.offset && o.offset < module.end)
+            || parsed.pattern_declarations.iter().any(|d| d.token != case.token && d.module == case.module && d.name == case.name && case.scope_start <= d.scope_start && d.scope_start < module.end)
+            || parsed.declarations.iter().chain(&parsed.potential_bindings).any(|d| d.name == case.name && case.scope_start <= d.visible_start && d.visible_start < module.end && parsed.declaration_module(d) == Some(case.module.as_str()))
+        {
+            return Ok(None);
+        }
+        Ok(Some(open.offset))
+    }
+
     // A typed scrutinee identifies the DU independently of the pattern spelling.
-    // Admit only a directly visible local case introduced after competing opens;
+    // Admit a directly visible case or one from a captured local module open;
     // the annotation alone cannot rule out a later case/active pattern binding.
     fn locally_constrained_pattern_case(
         &mut self,
@@ -1571,9 +1629,16 @@ impl Workspace {
                 && d.name == usage.text
                 && !d.qualified_only
                 && d.scope_start < usage.start
-                && usage.start < d.scope_end
-                && (d.module == current || current.starts_with(&format!("{}.", d.module)))
         }) else {
+            return Ok(None);
+        };
+        let direct = usage.start < case.scope_end
+            && (case.module == current || current.starts_with(&format!("{}.", case.module)));
+        let epoch = if direct {
+            case.scope_start
+        } else if let Some(open) = self.captured_local_case_open(path, parsed, constructor, case)? {
+            open
+        } else {
             return Ok(None);
         };
         // Attributes on the DU can change case qualification. Parent-module
@@ -1612,11 +1677,9 @@ impl Workspace {
             return Ok(None);
         }
         if self
-            .effective_imports_since(path, parsed, constructor, case.scope_start)?
+            .effective_imports_since(path, parsed, constructor, epoch)?
             .iter()
-            .any(|o| {
-                case.scope_start < o.offset && o.offset < usage.start && usage.start < o.scope_end
-            })
+            .any(|o| epoch < o.offset && o.offset < usage.start && usage.start < o.scope_end)
             || parsed.uncertain.iter().any(|u| {
                 u.start < usage.end
                     && case.scope_start < u.end
@@ -6267,6 +6330,141 @@ mod tests {
         fs::remove_dir_all(path).unwrap();
     }
     #[test]
+    fn nominal_captured_local_open_union_payload() {
+        let source = "[<RequireQualifiedAccess>]\nmodule Consumer\nopen External\nmodule Types =\n    type Payload = { Flag:bool }\n    type State = | Running of Payload\nopen Types\nlet read (state:State) =\n    match state with\n    | Running item -> item.Flag\n";
+        let (path, mut ws) = workspace(source);
+        certify_type_names(&path, &mut ws, json!({}));
+        partial_provider_inventory(&path, &mut ws);
+        for phase in 0..3 {
+            let shift = usize::from(phase == 1);
+            if phase == 1 {
+                ws.dispatch("document/change", &json!({"path":path.join("Main.fs"),"version":1,"text":format!("// dirty\n{source}")})).unwrap();
+            } else if phase == 2 {
+                drop(ws);
+                ws = Workspace::open(&json!({"root":path})).unwrap();
+                certify_type_names(&path, &mut ws, json!({}));
+                partial_provider_inventory(&path, &mut ws);
+            }
+            for (col, target_line, start, end) in [(27, 4, 21, 25), (6, 5, 19, 26)] {
+                let answer = query(&mut ws, &path, "navigation/definition", 9 + shift, col);
+                assert_eq!(answer["completeness"], "exact", "{phase}: {answer}");
+                assert_eq!(
+                    answer["locations"],
+                    json!([{"uri":project::uri(path.join("Main.fs").to_str().unwrap()),"range":{"start":{"line":target_line+shift,"character":start},"end":{"line":target_line+shift,"character":end}}}])
+                );
+            }
+            let refs = query(&mut ws, &path, "navigation/references", 9 + shift, 14);
+            assert_eq!(refs["completeness"], "exact", "{refs}");
+            assert_eq!(
+                refs["locations"],
+                json!([{"uri":project::uri(path.join("Main.fs").to_str().unwrap()),"range":{"start":{"line":9+shift,"character":22},"end":{"line":9+shift,"character":26}}}])
+            );
+        }
+        assert_eq!(ws.index.counters.helper_starts, 0);
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn nominal_captured_local_open_competition_and_payload_origin() {
+        let prefix = "module Consumer\nopen External\nmodule Types =\n    type Payload = { Flag:bool }\n    type State = | Running of Payload\n";
+        let read =
+            "let read (state:State) =\n    match state with\n    | Running item -> item.Flag\n";
+        let (path, mut ws) = workspace(&format!("{prefix}open Types\n{read}"));
+        certify_type_names(&path, &mut ws, json!({}));
+        partial_provider_inventory(&path, &mut ws);
+        for (version, (body, before, after, expected)) in [
+            ("", "", "", true),
+            // The case's payload annotation is captured before both rebindings.
+            ("    type Payload = { Other:int }\n", "", "", true),
+            ("", "", "type Payload = { Other:int }\n", true),
+            ("", "", "module Sibling =\n    open External\n", true),
+            ("", "open External\n", "", false),
+            ("", "", "open External\n", false),
+            ("", "module Types = Other\n", "", false),
+            ("", "module Types =\n    let marker = 0\n", "", false),
+            ("", "type Types = { Other:int }\n", "", false),
+            ("", "let Types = 0\n", "", false),
+            ("", "", "let Running = 0\n", false),
+            ("", "", "let (|Running|) x = x\n", false),
+            ("", "", "type Other = | Running of Types.Payload\n", false),
+            ("    type Other = | Running of Payload\n", "", "", false),
+            ("    let (|Running|) x = x\n", "", "", false),
+            ("    let Running = 0\n", "", "", false),
+            ("    open External\n", "", "", false),
+            (
+                "    [<AutoOpen>]\n    module Hidden =\n        let marker = 0\n",
+                "",
+                "",
+                false,
+            ),
+            (
+                "",
+                "",
+                "[<AutoOpen>]\nmodule Later =\n    let marker = 0\n",
+                false,
+            ),
+            ("    type State = { Other:int }\n", "", "", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let source = format!("{prefix}{body}{before}open Types\n{after}{read}");
+            ws.dispatch(
+                "document/change",
+                &json!({"path":path.join("Main.fs"),"version":version+1,"text":source}),
+            )
+            .unwrap();
+            let line = source.lines().count() - 1;
+            for (column, target_line, start, end) in [(27, 3, 21, 25), (6, 4, 19, 26)] {
+                let answer = query(&mut ws, &path, "navigation/definition", line, column);
+                if expected {
+                    assert_eq!(answer["completeness"], "exact", "{source}: {answer}");
+                    assert_eq!(
+                        answer["locations"],
+                        json!([{"uri":project::uri(path.join("Main.fs").to_str().unwrap()),"range":{"start":{"line":target_line,"character":start},"end":{"line":target_line,"character":end}}}])
+                    );
+                } else {
+                    assert_ne!(answer["completeness"], "exact", "{source}: {answer}");
+                    assert!(answer["locations"].as_array().unwrap().is_empty());
+                }
+            }
+        }
+        // Persist a changed case payload and reopen: old field identity must not
+        // survive either overlay invalidation or the stored source summary.
+        let rebound = prefix
+            .replace("type State", "type Other = { Flag:int }\n    type State")
+            .replace("of Payload", "of Other");
+        let source = format!("{rebound}open Types\n{read}");
+        fs::write(path.join("Main.fs"), &source).unwrap();
+        ws.dispatch(
+            "document/change",
+            &json!({"path":path.join("Main.fs"),"version":100,"text":source}),
+        )
+        .unwrap();
+        for restart in [false, true] {
+            if restart {
+                drop(ws);
+                ws = Workspace::open(&json!({"root":path})).unwrap();
+                certify_type_names(&path, &mut ws, json!({}));
+                partial_provider_inventory(&path, &mut ws);
+            }
+            let answer = query(
+                &mut ws,
+                &path,
+                "navigation/definition",
+                source.lines().count() - 1,
+                27,
+            );
+            assert_eq!(answer["completeness"], "exact", "{answer}");
+            assert_eq!(
+                answer["locations"],
+                json!([{"uri":project::uri(path.join("Main.fs").to_str().unwrap()),"range":{"start":{"line":4,"character":19},"end":{"line":4,"character":23}}}])
+            );
+        }
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
     fn nominal_local_union_payload_competition_and_declaration_scope() {
         let prefix = "module Consumer\nopen External\nmodule Types =\n    type Payload = { Detail:int }\n    type State = | Wrapped of Payload\n";
         let read = "    module Reader =\n        let read (state:State) =\n            match state with\n            | Wrapped item -> item.Detail\n";
@@ -6346,6 +6544,11 @@ mod tests {
                 prefix.replace("of Payload", "of (Payload * Payload)"),
                 read
             ),
+            format!(
+                "{prefix}{}",
+                read.replace("Wrapped item", "Wrapped item | Wrapped item")
+            ),
+            format!("{prefix}{}", read.replace("Wrapped item", "Wrapped (item")),
         ]
         .into_iter()
         .enumerate()
@@ -6360,6 +6563,19 @@ mod tests {
             let answer = query(&mut ws, &path, "navigation/definition", line, col);
             assert_ne!(answer["completeness"], "exact", "{source}: {answer}");
             assert!(answer["locations"].as_array().unwrap().is_empty());
+            let head = query(&mut ws, &path, "navigation/definition", line, 14);
+            if version == 4 {
+                // Unsupported tuple payload inference does not invalidate the
+                // independently proved case definition.
+                assert_eq!(head["completeness"], "exact", "{source}: {head}");
+                assert_eq!(
+                    head["locations"],
+                    json!([{"uri":project::uri(path.join("Main.fs").to_str().unwrap()),"range":{"start":{"line":4,"character":19},"end":{"line":4,"character":26}}}])
+                );
+            } else {
+                assert_ne!(head["completeness"], "exact", "{source}: {head}");
+                assert!(head["locations"].as_array().unwrap().is_empty());
+            }
         }
         drop(ws);
         fs::remove_dir_all(path).unwrap();

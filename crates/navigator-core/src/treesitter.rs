@@ -4112,6 +4112,11 @@ impl Extractor<'_> {
         }
     }
     fn extract_constructor_pattern(&mut self, node: Node<'_>, declarations: &HashSet<usize>) {
+        // Recovery can manufacture a simple binder from an unclosed payload
+        // pattern. Such a rule cannot certify either case or payload identity.
+        if node.has_error() {
+            return;
+        }
         let Some(pattern) = node
             .child_by_field_name("pattern")
             .filter(|n| n.kind() == "identifier_pattern")
