@@ -234,6 +234,25 @@ fn supported(parsed: &ParsedFile, token: usize) -> bool {
     })
 }
 
+// An explicit type header has a source identity even when its container's
+// value/import environment requires forward analysis. This only qualifies a
+// declaration selected by full owner, arity, visibility and uniqueness; it
+// never discharges uncertainty for uses, receivers or reference-domain closure.
+fn nominal_declaration_supported(parsed: &ParsedFile, token: usize) -> bool {
+    parsed
+        .nominal_declarations
+        .iter()
+        .any(|declaration| declaration.token == token)
+        && parsed.tokens.get(token).is_some_and(|t| {
+            !parsed.uncertain.iter().any(|u| {
+                u.start <= t.start
+                    && t.start < u.end
+                    && u.name.as_ref().is_none_or(|n| n == &t.text)
+                    && u.reason != "Recursive modules need forward scope analysis"
+            })
+        })
+}
+
 // This certificate is only about names escaping a complete ordinary RHS.
 // It never makes an uncertain expression supported for type/receiver inference.
 fn uncertainty_can_bind_name(
@@ -1439,7 +1458,7 @@ impl Workspace {
                 .map(|declaration| (declaration.token, declaration.accessibility.as_str()))
                 .collect::<Vec<_>>();
             for (at, access) in declarations {
-                if !supported(owner, at) {
+                if !nominal_declaration_supported(owner, at) {
                     return Ok(DeclarationLookup::Unknown);
                 }
                 if self.nominal_accessible(&candidate, owner, at, access, path, parsed, token) {
@@ -1482,17 +1501,10 @@ impl Workspace {
         parsed: &ParsedFile,
         token: usize,
     ) -> Result<Option<Symbol>> {
-        if !supported(parsed, token) {
-            return Ok(None);
-        }
         // This logical declaration namespace is distinct from canonical runtime
         // types used for receiver proofs. In particular, alias constructor
         // expressions never enter this route merely because names coincide.
-        if parsed
-            .nominal_declarations
-            .iter()
-            .any(|declaration| declaration.token == token)
-        {
+        if nominal_declaration_supported(parsed, token) {
             return Ok(Some(self.source_symbol(
                 path,
                 parsed,
@@ -1501,6 +1513,9 @@ impl Workspace {
                 false,
                 false,
             )));
+        }
+        if !supported(parsed, token) {
+            return Ok(None);
         }
         let text = parsed
             .type_aliases
@@ -5480,6 +5495,35 @@ mod tests {
         drop(ws);
         fs::remove_dir_all(path).unwrap();
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+    #[test]
+    fn document_recursive_container_nominal_head_has_explicit_identity() {
+        let source = "module Consumer\nlet consume (x: global.Imported.TokenId) = x\n";
+        let (path, mut ws) = workspace(source);
+        let imported = path.join("Imported.fs");
+        fs::write(&imported, "module rec Imported\ntype TokenId = TokenId of int\nlet forward = later\nlet later = 1\n").unwrap();
+        let project = path.join("Main.fsproj");
+        fs::write(
+            &project,
+            fs::read_to_string(&project).unwrap().replace(
+                "<Compile Include=",
+                "<Compile Include=\"Imported.fs\"/><Compile Include=",
+            ),
+        )
+        .unwrap();
+        certify_type_names(&path, &mut ws, json!({}));
+        let answer = query(&mut ws, &path, "navigation/definition", 1, 32);
+        assert_eq!(answer["completeness"], "exact", "{answer}");
+        assert_eq!(
+            answer["locations"],
+            json!([{"uri":project::uri(imported.to_str().unwrap()),"range":{"start":{"line":1,"character":5},"end":{"line":1,"character":12}}}])
+        );
+        // Nominal declaration identity alone does not certify forward value
+        // bindings or a complete public reference domain in this container.
+        let references = query(&mut ws, &path, "navigation/references", 1, 32);
+        assert_ne!(references["completeness"], "exact", "{references}");
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
     }
     #[test]
     fn document_nominal_heads_preserve_arity_accessibility_and_compile_order() {
