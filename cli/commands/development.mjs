@@ -138,6 +138,12 @@ export class TestCommand extends Command {
       await exec('python3', ['semantic/tests/foreign_project_coverage.py'], { timeout: 300000 });
       return;
     }
+    if(this.layer==='foreign-project-staleness') {
+      for (const key of ['FSHARP_CONTEXT_OUTPUT', 'FSHARP_CONTEXT_MODEL', 'FSHARP_CONTEXT_HELPER']) if (!process.env[key]) throw new Error(`${key} is required for the copied foreign-binary native controls.`);
+      const { foreignProjectStaleness } = await import('../lib/foreign-project-controls.mjs');
+      await foreignProjectStaleness();
+      return;
+    }
     if(this.layer==='test-project-membership') {
       if (!process.env.FSHARP_CONTEXT_OUTPUT) throw new Error('FSHARP_CONTEXT_OUTPUT is required for disposable test-project controls.');
       await exec('python3', ['scripts/dependency-age.py', '--cached']);

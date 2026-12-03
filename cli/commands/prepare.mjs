@@ -51,6 +51,60 @@ function requireCompleteGraph(model) {
     throw new Error(`Incomplete project graph; no reusable context can be prepared. ${(model.diagnostics || []).slice(0, 8).join('; ') || 'No evaluated projects were returned.'}`);
   }
 }
+function representedAssemblies(model) {
+  if (model.assemblyOwnershipVersion !== 1 || model.projects.some(project =>
+    !Array.isArray(project.sourceAssemblyPaths) || !Array.isArray(project.workspaceAssemblyReferences)
+    || !Array.isArray(project.referenceBindings) || !Array.isArray(project.references)
+    || !Array.isArray(project.projectReferenceBindings))) {
+    throw new Error('Project manifest lacks represented-source assembly provenance; reevaluate with the current helper.');
+  }
+  const owned = new Set(model.projects.flatMap(project => project.sourceAssemblyPaths));
+  const projects = new Map(model.projects.map(project => [project.path, project]));
+  const declared = model.projects.flatMap(project => project.sourceAssemblyPaths);
+  if (owned.size !== declared.length || projects.size !== model.projects.length) throw new Error('Ambiguous represented source assembly ownership; reevaluate before exporting metadata.');
+  if ([...owned].some(file => typeof file !== 'string' || !path.isAbsolute(file))
+      || model.projects.some(project => project.outputPath && !project.sourceAssemblyPaths.includes(project.outputPath)
+        || project.workspaceAssemblyReferences.some(file => !owned.has(file))
+        || project.referenceBindings.some(binding => typeof binding.path !== 'string' || binding.isWorkspace !== owned.has(binding.path)))) {
+    throw new Error('Project assembly ownership disagrees with represented source outputs; reevaluate before exporting metadata.');
+  }
+  for (const project of model.projects) {
+    const edges = new Set(project.references);
+    const rows = project.projectReferenceBindings;
+    if (edges.size !== project.references.length || rows.length !== edges.size
+        || new Set(rows.map(row => row.projectPath)).size !== rows.length
+        || rows.some(row => !edges.has(row.projectPath) || !Array.isArray(row.assemblyPaths)
+          || new Set(row.assemblyPaths).size !== row.assemblyPaths.length
+          || row.assemblyPaths.some(file => !project.assemblyReferences.includes(file)))) {
+      throw new Error('Project reference image provenance is missing or inconsistent; reevaluate before exporting metadata.');
+    }
+    for (const row of rows) {
+      const source = projects.get(row.projectPath);
+      if (row.assemblyPaths.some(file => source ? !source.sourceAssemblyPaths.includes(file) : owned.has(file))) {
+        throw new Error('Project reference image ownership conflicts with its evaluated source owner; reevaluate before exporting metadata.');
+      }
+      if (!source && row.assemblyPaths.length === 0) {
+        throw new Error(`Unknown metadata coverage for unrepresented project reference: ${row.projectPath}; no selected image was proven.`);
+      }
+    }
+  }
+  return owned;
+}
+function requireEnvironmentCoverage(environment, model) {
+  const selected = new Map();
+  for (const binding of environment.referenceBindings || []) {
+    if (selected.has(binding.path)) throw new Error('Import environment has duplicate selected image coverage.');
+    selected.set(binding.path, binding);
+  }
+  const witnessed = new Set((environment.inputHashes || []).filter(row => /^[0-9a-f]{64}$/.test(row.sha256)).map(row => row.path));
+  for (const project of model.projects) for (const binding of project.referenceBindings) {
+    if (binding.isWorkspace) continue;
+    const coverage = selected.get(binding.path);
+    if (!coverage || coverage.isWorkspace !== false || coverage.identity !== binding.identity || !witnessed.has(binding.path)) {
+      throw new Error(`Unknown selected reference metadata coverage: ${binding.path}; prepare matching declarations and byte witnesses.`);
+    }
+  }
+}
 async function writeJson(file, value) {
   await mkdir(path.dirname(file), { recursive: true });
   const temp = `${file}.${process.pid}.tmp`;
@@ -95,8 +149,7 @@ function selection(command) {
 async function exportCatalog(helper, model, selected, timeout, metrics, filename, batchSize) {
   requireCompleteGraph(model);
   const references = [...new Set(model.projects.flatMap(project => project.assemblyReferences || []))];
-  const ownedPaths = new Set(model.projects.flatMap(project => [project.outputPath, ...(project.workspaceAssemblyReferences || [])]).filter(Boolean).map(file => path.resolve(file)));
-  if (model.projects.some(project => !Array.isArray(project.workspaceAssemblyReferences))) throw new Error('Project manifest lacks workspace assembly provenance; reevaluate with the current helper before exporting libraries.');
+  const ownedPaths = representedAssemblies(model);
   const external = references.filter(file => !ownedPaths.has(path.resolve(file)));
   const availableReferences = [];
   // Dependency resolution may legitimately reach a workspace binary from an
@@ -137,8 +190,7 @@ async function exportCatalog(helper, model, selected, timeout, metrics, filename
 }
 async function exportEnvironment(helper, model, timeout, metrics, filename) {
   requireCompleteGraph(model);
-  if (model.projects.some(project => !Array.isArray(project.workspaceAssemblyReferences))) throw new Error('Project manifest lacks workspace assembly provenance; reevaluate before exporting the import environment.');
-  const owned = new Set(model.projects.flatMap(project => [project.outputPath, ...(project.workspaceAssemblyReferences || [])]).filter(Boolean).map(file => path.resolve(file)));
+  const owned = representedAssemblies(model);
   const references = [...new Set(model.projects.flatMap(project => project.assemblyReferences || []))];
   const existing = [];
   for (const file of references) {
@@ -155,12 +207,12 @@ async function exportEnvironment(helper, model, timeout, metrics, filename) {
     && environment.termNameInventory === 'known-external-expression-bindings';
   if (environment.factsVersion !== 2 || !(complete || scoped)) throw new Error('Helper did not certify supported selected import-environment coverage.');
   await requireMetadataContract(environment);
+  requireEnvironmentCoverage(environment, model);
   await writeJson(filename, environment);
   return environment;
 }
 async function exportSharedExperiment(helper, model, selected, timeout, metrics, output, memoryMb) {
-  if (model.projects.some(project => !Array.isArray(project.workspaceAssemblyReferences))) throw new Error('Project manifest lacks workspace assembly provenance.');
-  const owned = new Set(model.projects.flatMap(project => [project.outputPath, ...(project.workspaceAssemblyReferences || [])]).filter(Boolean).map(file => path.resolve(file)));
+  const owned = representedAssemblies(model);
   const references = [...new Set(model.projects.flatMap(project => project.assemblyReferences || []))];
   const existing = [];
   for (const file of references) { try { await access(file); existing.push(file); } catch (error) { if (error.code !== 'ENOENT' || !owned.has(path.resolve(file))) throw error; } }
@@ -179,6 +231,7 @@ async function exportSharedExperiment(helper, model, selected, timeout, metrics,
       || environment.scopeNameInventory !== 'all-external-namespace-and-module-declarations'
       || environment.termNameInventory !== 'all-external-expression-bindings') throw new Error('Shared preparation requires a complete inventory; partial provider coverage requires ordinary prepare --native-index.');
   await requireMetadataContract(environment);
+  requireEnvironmentCoverage(environment, model);
   return { ...result, environment };
 }
 async function prepareNative(kind, input, output, backend, metrics) {

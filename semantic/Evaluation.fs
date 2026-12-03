@@ -96,18 +96,39 @@ module Evaluation =
             {path=file;virtualPath=virtualPath;compileIndex=index})
         let refs = items "ProjectReference" |> Array.map getPath
         let referenceItems = Array.append (items "ReferencePath") (items "ReferencePathWithRefAssemblies")
-        let assemblies = referenceItems |> Array.map getPath |> Array.distinct
+        // Resolution items can contain both implementation and reference
+        // images of one identity. Only the compiler arguments establish the
+        // selected binary paths; equal assembly identity is not byte equality.
+        let assemblies =
+            args |> Array.choose(fun argument ->
+                if argument.StartsWith("-r:",StringComparison.Ordinal) then Some(argument.Substring(3))
+                elif argument.StartsWith("--reference:",StringComparison.Ordinal) then Some(argument.Substring(12))
+                else None)
+            |> Array.map(trimQuoted >> Paths.absolute dir) |> Array.distinct
         let projectAssemblies = referenceItems |> Array.filter(fun item ->
             Json.str "ReferenceSourceTarget" "" item = "ProjectReference" ||
             Json.str "MSBuildSourceProjectFile" "" item <> "" ||
             Json.str "ProjectReferenceOriginalItemSpec" "" item <> "") |> Array.map getPath
+        // Bind edges only through explicit MSBuild item provenance. A missing
+        // or conflicting origin leaves an empty row (unknown), never an
+        // inferred owner based on a directory or assembly basename.
+        let selectedAssemblies=HashSet<string>(assemblies,Paths.comparer)
+        let projectReferenceBindings=refs |> Array.distinct |> Array.map(fun reference ->
+            let selected=referenceItems |> Array.choose(fun item ->
+                let image=getPath item
+                let origins=[|"MSBuildSourceProjectFile";"ProjectReferenceOriginalItemSpec";"OriginalProjectReferenceItemSpec"|]
+                            |> Array.map(fun key -> Json.str key "" item) |> Array.filter((<>) "")
+                            |> Array.map(Paths.absolute dir) |> Array.distinct
+                if selectedAssemblies.Contains image && origins.Length=1 && Paths.comparer.Equals(origins[0],reference)
+                then Some image else None) |> Array.distinct
+            {projectPath=reference;assemblyPaths=selected})
         let ownAssemblies = [|property "TargetPath" evaluated;property "TargetRefPath" evaluated|] |> Array.filter((<>) "") |> Array.map(Paths.absolute dir)
         let workspaceAssemblies = Array.append projectAssemblies ownAssemblies |> Array.distinct
         let imports = (property "MSBuildAllProjects" evaluated).Split(';',StringSplitOptions.RemoveEmptyEntries)
         let assets = property "ProjectAssetsFile" evaluated
-        // Source order and reference selection depend on project shape, not on
-        // the bytes of an otherwise unchanged referenced output DLL. Missing
-        // ambient files are retained so their later creation is detectable.
+        // Represented F# source ownership is finalized after graph discovery.
+        // Unrepresented project DLLs then become metadata/freshness inputs.
+        // Missing ambient files are retained for appearance detection.
         let rec ambient directory = seq {
             for name in ["global.json";"Directory.Build.props";"Directory.Build.targets";"Directory.Packages.props";"NuGet.Config";"nuget.config"] do
                 yield Path.Combine(directory,name)
@@ -134,7 +155,7 @@ module Evaluation =
             let exists=File.Exists assembly
             let identity=if exists then System.Reflection.AssemblyName.GetAssemblyName(assembly).FullName else ""
             {path=assembly;identity=identity;exists=exists;isWorkspace=Array.contains assembly workspaceAssemblies})
-        {path=path;name=Path.GetFileNameWithoutExtension path;targetFramework=selectedTfm;configuration=configuration;files=fromArgs;references=refs;assemblyReferences=assemblies;workspaceAssemblyReferences=workspaceAssemblies;items=projectItems;compilerArgs=args;outputPath=property "TargetPath" evaluated;inputs=inputs;referenceBindings=bindings;evaluation="design-time-fsc-arguments";sourceMembership=membership;membershipReusable=reusable;membershipDiagnostics=membershipNotes;environmentCertificate=environmentCertificate}
+        {path=path;name=Path.GetFileNameWithoutExtension path;targetFramework=selectedTfm;configuration=configuration;files=fromArgs;references=refs;assemblyReferences=assemblies;workspaceAssemblyReferences=workspaceAssemblies;sourceAssemblyPaths=ownAssemblies |> Array.distinct;projectReferenceBindings=projectReferenceBindings;items=projectItems;compilerArgs=args;outputPath=property "TargetPath" evaluated;inputs=inputs;referenceBindings=bindings;evaluation="design-time-fsc-arguments";sourceMembership=membership;membershipReusable=reusable;membershipDiagnostics=membershipNotes;environmentCertificate=environmentCertificate}
 
     let workspace (parameters: JsonElement) =
         let root = Json.str "root" "" parameters |> Paths.canonical
@@ -158,11 +179,22 @@ module Evaluation =
                     for reference in model.references do
                         if reference.EndsWith(".fsproj",StringComparison.OrdinalIgnoreCase) then pending.Enqueue reference
                 with error -> failures.Add($"Project {path}: {error.Message}")
+        // A ProjectReference is not proof that its source declarations are
+        // represented. Only outputs explicitly reported by evaluated F# nodes
+        // may be excluded from binary exports. In particular C# projects stay
+        // external, including their implementation and reference images.
+        let represented=HashSet<string>(results |> Seq.collect(fun p -> p.sourceAssemblyPaths),Paths.comparer)
+        let projects=results |> Seq.map(fun project ->
+            let foreign=project.workspaceAssemblyReferences |> Array.filter(represented.Contains >> not)
+            {project with
+                workspaceAssemblyReferences=project.workspaceAssemblyReferences |> Array.filter represented.Contains
+                referenceBindings=project.referenceBindings |> Array.map(fun binding -> {binding with isWorkspace=represented.Contains binding.path})
+                inputs=Array.append project.inputs foreign |> Array.distinct}) |> Seq.toArray
         let selection=Json.str "solution" "" parameters
-        let inputs=Seq.append (results |> Seq.collect (fun p -> p.inputs)) (if selection="" then Seq.empty else Seq.singleton(Paths.absolute root selection)) |> Seq.distinct |> Seq.toArray
+        let inputs=Seq.append (projects |> Seq.collect (fun p -> p.inputs)) (if selection="" then Seq.empty else Seq.singleton(Paths.absolute root selection)) |> Seq.distinct |> Seq.toArray
         let shapeHashes=inputs |> Array.map Fingerprints.state
-        let semanticInputs=Seq.append inputs (results |> Seq.collect(fun p -> p.assemblyReferences)) |> Seq.distinct |> Seq.toArray
-        {root=root;projects=results.ToArray();inputs=inputs;inputHashes=shapeHashes;projectInputHashes=shapeHashes;semanticInputHashes=semanticInputs |> Array.map Fingerprints.state;completeness=(if failures.Count=0 then "exact" else "unavailable");diagnostics=failures.ToArray()}
+        let semanticInputs=Seq.append inputs (projects |> Seq.collect(fun p -> p.assemblyReferences)) |> Seq.distinct |> Seq.toArray
+        {assemblyOwnershipVersion=1;root=root;projects=projects;inputs=inputs;inputHashes=shapeHashes;projectInputHashes=shapeHashes;semanticInputHashes=semanticInputs |> Array.map Fingerprints.state;completeness=(if failures.Count=0 then "exact" else "unavailable");diagnostics=failures.ToArray()}
 
     let requireComplete (workspace:WorkspaceModel) =
         if workspace.completeness<>"exact" then

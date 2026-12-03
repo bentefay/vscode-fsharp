@@ -28,6 +28,30 @@ def main():
     owned = {p for project in model['projects'] for p in project['workspaceAssemblyReferences']}
     witnessed = {p['path']: p['sha256'] for p in environment['inputHashes']}
     project_witnessed = {p['path']: p['sha256'] for p in model['projectInputHashes']}
+    selected_paths = {b['path'] for b in environment['referenceBindings'] if not b['isWorkspace']}
+    selected_bindings = {b['path']: b for b in environment['referenceBindings']}
+    uncovered = sorted({b['path'] for p in model['projects'] for b in p['referenceBindings']
+                        if not b['isWorkspace'] and (b['path'] not in selected_paths
+                        or selected_bindings[b['path']]['identity'] != b['identity']
+                        or b['path'] not in witnessed)})
+    record('all-selected-project-images-covered', not uncovered, uncoveredPaths=uncovered)
+    for project in model['projects']:
+        effective = {str((Path(project['path']).parent/arg.split(':', 1)[1].strip('"')).resolve())
+                     for arg in project['compilerArgs'] if arg.startswith(('-r:', '--reference:'))}
+        record('effective-compiler-reference-set:'+project['path'],
+               set(project['assemblyReferences']) == effective
+               and {b['path'] for b in project['referenceBindings']} == effective)
+        edges = project.get('projectReferenceBindings', [])
+        record('project-edge-provenance-complete:'+project['path'],
+               len(edges) == len(project['references'])
+               and {edge['projectPath'] for edge in edges} == set(project['references'])
+               and all(set(edge['assemblyPaths']) <= effective for edge in edges))
+        for reference in project['references']:
+            if Path(reference).suffix == '.csproj':
+                matching = [edge for edge in edges if edge['projectPath'] == reference]
+                record('foreign-edge-has-selected-image:'+reference+':'+project['path'],
+                       len(matching) == 1 and bool(matching[0]['assemblyPaths'])
+                       and all(p in selected_paths for p in matching[0]['assemblyPaths']))
     for path in foreign:
         bindings = [b for p in model['projects'] for b in p['referenceBindings'] if b['path'] == path]
         record('foreign-reference-is-external:'+path, all(b['isWorkspace'] is False for b in bindings)
@@ -35,6 +59,7 @@ def main():
         digest = hashlib.sha256(Path(path).read_bytes()).hexdigest() if Path(path).is_file() else 'missing'
         record('foreign-project-bytes-witnessed:'+path, project_witnessed.get(path) == digest)
         record('foreign-metadata-bytes-witnessed:'+path, digest != 'missing' and witnessed.get(path) == digest)
+        record('foreign-selected-binding-covered:'+path, path in selected_paths)
     # FCS can select a reference or implementation image. Every selected foreign
     # binding must retain a positive declaration inventory, not merely a hash.
     selected = [b for b in environment['referenceBindings'] if Path(b['path']).name in names]

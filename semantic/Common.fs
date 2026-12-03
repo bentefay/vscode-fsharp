@@ -79,18 +79,22 @@ module Fingerprints =
     let state path = if File.Exists path then file path elif Directory.Exists path then {path=Paths.canonical path;sha256="directory"} else {path=Paths.canonical path;sha256="missing"}
 type ProjectItem = { path: string; virtualPath: string; compileIndex: int }
 type ReferenceBinding = { path: string; identity: string; exists: bool; isWorkspace: bool }
+type ProjectReferenceBinding = { projectPath: string; assemblyPaths: string array }
 type SourceMembership = { root:string; recursive:bool; extensions:string array; excludedDirectories:string array; sha256:string; entries:int }
 type EnvironmentInput = { name:string; sha256:string }
 type EnvironmentCertificate = { version:int; contract:string; toolchain:string; inputs:EnvironmentInput array; traceInvocations:int; positiveReads:int; negativeReads:int; globalization:JsonNode }
 type ProjectModel = {
     path: string; name: string; targetFramework: string; configuration: string
     files: string array; references: string array; assemblyReferences: string array; workspaceAssemblyReferences: string array
+    sourceAssemblyPaths: string array
+    projectReferenceBindings: ProjectReferenceBinding array
     items: ProjectItem array; compilerArgs: string array; outputPath: string
     inputs: string array; referenceBindings: ReferenceBinding array; evaluation: string
     sourceMembership:SourceMembership array; membershipReusable:bool; membershipDiagnostics:string array
     environmentCertificate:EnvironmentCertificate
 }
 type WorkspaceModel = {
+    assemblyOwnershipVersion: int
     root: string; projects: ProjectModel array; inputs: string array
     inputHashes: FileStamp array; projectInputHashes: FileStamp array; semanticInputHashes: FileStamp array
     completeness: string; diagnostics: string array
