@@ -128,6 +128,70 @@ def validate_descriptor(prepared, fixture, fresh):
         assert {key: prepared['hashes'][value] for key, value in prepared['settings'].items()} == fixture['assetPins'], 'Descriptor assets differ from immutable context pins'
 
 
+def evaluation_root(spec, prepared):
+    repository=Path(spec['sourceRepository']).resolve()
+    root=Path(spec.get('evaluationRoot',prepared['root'])).resolve()
+    assert root.is_dir() and root.is_relative_to(repository) and root.is_relative_to(Path(prepared['root']).resolve()), 'Evaluation root outside audited workspace'
+    assert any(Path(p).parent == root for p in spec['expectedProjects']), 'Evaluation root must select an expected project owner'
+    return str(root)
+
+
+def validate_dirty_cases(spec, prepared, fixtures, cases):
+    allowed=spec.get('allowedDirtyFiles',[])
+    assert len(allowed)==len(set(allowed)) and len(allowed)<=8, 'Dirty files must be a bounded distinct set'
+    root=Path(prepared['root']).resolve()
+    for name in allowed:
+        path=Path(name)
+        assert path.is_absolute() and path.resolve().is_relative_to(root) and path.suffix=='.fs' and name in prepared['hashes'], 'Dirty source must be an explicitly pinned workspace F# file'
+    for case in cases:
+        if not case.get('edit'): continue
+        name=case['edit']['file']; relative=Path(name)
+        assert not relative.is_absolute() and '..' not in relative.parts, 'Dirty source must be workspace relative'
+        path=root/relative
+        fixture=next(f for f in fixtures if f['id']==case['fixture'])
+        assert str(path) in allowed and name in fixture['files'], 'Prepared dirty edit was not explicitly allowed'
+        assert case.get('operation','definition')=='definition' and not case.get('afterChoiceEdit'), 'Prepared dirty qualification supports ordinary unsaved definition edits only'
+
+
+def validate_reference_conditions(conditions, model):
+    evidence=[]
+    for condition in conditions:
+        source=Path(condition['sourcePath'])
+        assert digest(source)==condition['sourceSha256'], 'Conditional reference source changed'
+        owners=[p for p in model['projects'] if p['path']==condition['projectPath'] and p['targetFramework']==condition['targetFramework'] and p['configuration']==condition['configuration']]
+        assert len(owners)==1, 'Conditional reference owner variant missing or ambiguous'
+        owner=owners[0]; files=owner['files']
+        assert owner['membershipReusable'] is True and str(source) in files, 'Conditional reference source is not an evaluated member'
+        assert not any(Path(name).suffix.lower()=='.fsi' for name in files), 'Conditional reference signature absence is not established'
+        evidence.append({'id':condition['id'],'sourcePath':str(source),'sourceSha256':condition['sourceSha256'],
+            'projectPath':owner['path'],'targetFramework':owner['targetFramework'],'configuration':owner['configuration'],
+            'compileIndex':files.index(str(source)),'orderedSources':files,'pairedSignatureInputs':[],'verified':True})
+    return evidence
+
+
+def prepared_manifest(manifest, stage):
+    result=copy.deepcopy(manifest)
+    for case in result['cases']:
+        if case.get('awaitPreparedContext',{}).get('fromFreshPreparation'):
+            assert case['awaitPreparedContext']=={'fromFreshPreparation':True}, 'Fresh readiness cannot mix stale counts'
+            assert stage.get('validated') is True and 1 <= stage['projects'] <= 8 and stage['files'] > 0, 'Fresh readiness requires validated preparation'
+            case['awaitPreparedContext']={'projects':stage['projects'],'files':stage['files']}
+    return result
+
+
+def validate_reference_cases(spec, prepared, cases):
+    conditions=spec.get('referenceConditions',[])
+    assert len({c['id'] for c in conditions})==len(conditions), 'Conditional reference IDs must be distinct'
+    for case in cases:
+        if case.get('operation')!='references': continue
+        matches=[c for c in conditions if c['id']==case.get('conditionId')]
+        assert len(matches)==1, 'Prepared reference case requires a fresh applicability condition'
+        condition=matches[0]
+        path=str(Path(prepared['root'])/case['query']['file'])
+        assert path==condition['sourcePath'] and prepared['hashes'].get(path)==condition['sourceSha256'], 'Conditional reference case must match pinned source'
+        assert not case.get('edit'), 'Changed reference scopes require a separately authored condition'
+
+
 def validate_scoped_generation(generation, expected_projects, receipt, settings_override=None):
     """Validate schema4 scoped output before it enters the disposable profile."""
     generation=Path(generation).resolve()
@@ -195,7 +259,8 @@ def prepare(spec_path, prepared, native, native_hash, env, output, report):
         assert relative.suffix.lower() not in {'.dll', '.pdb', '.exe', '.so'}, 'Source compilation outputs cannot be allowlisted'
     generation = output/'prepared-generation'
     assert not generation.exists(), 'Preparation requires a new generation'
-    command = [str(cli), 'prepare', '--root', prepared['root'], '--out', str(generation), '--helper', str(helper), '--project-contexts', '--native-index', '--backend', str(native), '--timeout-ms', '300000', '--metrics', str(output/'preparation-metrics.json'), '--trace-dir', str(output/'preparation-traces')]
+    selected_root = evaluation_root(spec, prepared)
+    command = [str(cli), 'prepare', '--root', selected_root, '--out', str(generation), '--helper', str(helper), '--project-contexts', '--native-index', '--backend', str(native), '--timeout-ms', '300000', '--metrics', str(output/'preparation-metrics.json'), '--trace-dir', str(output/'preparation-traces')]
     stage = {'command': command, 'generation': str(generation), 'environmentHashes': {k: hashlib.sha256(v.encode()).hexdigest() for k,v in env.items()}, 'selectors': {k:env.get(k) for k in ['TEMP','TMP','TMPDIR','FSHARP_NAVIGATOR_TMPDIR','FN_DEVENV','HOME','PATH','LANG','LC_ALL']}, 'nativeSha256': native_hash, 'helperSha256': helper_hashes[helper.name]}
     report['explicitPreparation'] = stage
     before = snapshot(repository)
@@ -226,6 +291,7 @@ def prepare(spec_path, prepared, native, native_hash, env, output, report):
     receipt = json.loads(receipt_path.read_text())
     validate_scoped_generation(generation, spec['expectedProjects'], receipt)
     validation['receipt'] = receipt
+    stage['referenceConditions'] = validate_reference_conditions(spec.get('referenceConditions',[]), model)
     settings = json.loads((generation/'settings.json').read_text())
     updated = copy.deepcopy(prepared)
     updated['settings'] = {k.removeprefix('fsharpNavigator.'):v for k,v in settings.items() if k != 'fsharpNavigator.mode'}

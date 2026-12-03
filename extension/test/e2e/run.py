@@ -55,7 +55,12 @@ def main():
         assert len(external) == len(manifest['fixtures']) == 1, 'Prepared assets must use a separate one-root suite'
         assert prepared['schemaVersion'] == 1 and external[0]['externalAsset'] == prepared['asset']
         prepareContext.validate_descriptor(prepared, external[0], bool(preparation_spec))
-        assert not any(c.get('edit') for c in manifest['cases']), 'Prepared original sources are read-only'
+        if any(c.get('edit') for c in manifest['cases']):
+            assert preparation_spec, 'Prepared dirty-buffer tests require fresh explicit preparation'
+            prepareContext.validate_dirty_cases(json.loads(preparation_spec.read_text()), prepared, manifest['fixtures'], manifest['cases'])
+        if any(c.get('operation')=='references' for c in manifest['cases']):
+            assert preparation_spec, 'Prepared conditional references require fresh explicit preparation'
+            prepareContext.validate_reference_cases(json.loads(preparation_spec.read_text()), prepared, manifest['cases'])
     for fixture in manifest['fixtures']:
         assert fixture.get('externalAsset') or fixture['project'] in fixture['files']
         if fixture.get('workspaceFolder'): relative_file(fixture['workspaceFolder'])
@@ -183,13 +188,20 @@ def main():
             report['installedNativeHashes'] = {name: digest(installed_root/Path(name).relative_to('extension')) for name in bundled}
             assert report['installedNativeHashes'] == bundled, 'Installed native differs from immutable VSIX'
             with socket.socket() as sock: sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
-            run_env = {**env, 'FSNAV_E2E_MANIFEST': str(manifest_path), 'FSNAV_E2E_ROOTS': json.dumps(roots),
+            editor_manifest_path = output/'prepared-manifest-generated.json' if preparation_spec else manifest_path
+            run_env = {**env, 'FSNAV_E2E_MANIFEST': str(editor_manifest_path), 'FSNAV_E2E_ROOTS': json.dumps(roots),
                        'FSNAV_E2E_RESULT': str(output/'host.json'), 'FSNAV_E2E_PORT': str(port), 'FSHARP_NAVIGATOR_TRACE': navigation_trace}
             if preparation_spec:
                 native_name = 'extension/bin/linux-x64/fsharp-navigator'
                 assert native_name in bundled, 'Explicit producer qualification requires the packaged Linux x64 native'
                 native = installed_root/Path(native_name).relative_to('extension')
                 prepareContext.prepare(preparation_spec, prepared, native, bundled[native_name], run_env, output, report)
+                # Finalize readiness from the fresh model, without changing the
+                # manifest selector inherited by producer, editor and restart.
+                editor_manifest = prepareContext.prepared_manifest(manifest, report['explicitPreparation'])
+                editor_manifest_path.write_text(json.dumps(editor_manifest, indent=2)+'\n')
+                inputs.append(editor_manifest_path); hashes[str(editor_manifest_path)] = digest(editor_manifest_path)
+                report['editorManifest'] = {'path':str(editor_manifest_path),'sha256':digest(editor_manifest_path)}
                 report['preparedInputsBefore'] = verify_prepared()
                 settings.update({'fsharpNavigator.'+key:value for key,value in prepared['settings'].items()})
                 (user/'User/settings.json').write_text(json.dumps(settings)); report['settings'] = settings

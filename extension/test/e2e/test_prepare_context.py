@@ -7,6 +7,52 @@ prepare = importlib.util.module_from_spec(spec); spec.loader.exec_module(prepare
 
 
 class PreparationGuards(unittest.TestCase):
+    def test_ready_counts_come_from_fresh_generation_without_changing_authored_oracle(self):
+        manifest={'cases':[{'id':'case','awaitPreparedContext':{'fromFreshPreparation':True},'expected':{'target':'authored'}}]}
+        original=copy.deepcopy(manifest)
+        generated=prepare.prepared_manifest(manifest,{'validated':True,'projects':2,'files':523})
+        self.assertEqual(generated['cases'][0]['awaitPreparedContext'],{'projects':2,'files':523})
+        self.assertEqual(generated['cases'][0]['expected'],manifest['cases'][0]['expected'])
+        self.assertEqual(manifest,original)
+        with self.assertRaises(AssertionError): prepare.prepared_manifest(manifest,{'validated':False,'projects':2,'files':523})
+        manifest['cases'][0]['awaitPreparedContext']['files']=516
+        with self.assertRaises(AssertionError): prepare.prepared_manifest(manifest,{'validated':True,'projects':2,'files':523})
+
+    def test_separate_evaluation_root_stays_in_audited_workspace_and_owner_set(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); owner=root/'owner'; owner.mkdir()
+            request={'sourceRepository':str(root),'evaluationRoot':str(owner),'expectedProjects':[str(owner/'A.fsproj')]}
+            self.assertEqual(prepare.evaluation_root(request,{'root':str(root)}),str(owner))
+            for override in [str(root.parent),str(root/'missing'),str(root)]:
+                with self.assertRaises(AssertionError): prepare.evaluation_root({**request,'evaluationRoot':override},{'root':str(root)})
+
+    def test_prepared_dirty_edits_require_explicit_pinned_source_and_ordinary_definition(self):
+        prepared={'root':'/reviewed','hashes':{'/reviewed/A.fs':'hash'}}
+        fixtures=[{'id':'fixture','files':{'A.fs':'module A'}}]
+        case={'fixture':'fixture','edit':{'file':'A.fs','text':'// shifted\nmodule A'}}
+        request={'allowedDirtyFiles':['/reviewed/A.fs']}
+        prepare.validate_dirty_cases(request,prepared,fixtures,[case])
+        for bad in [{}, {'allowedDirtyFiles':['/other/A.fs']}, {'allowedDirtyFiles':['/reviewed/A.fs']*2}]:
+            with self.assertRaises(AssertionError): prepare.validate_dirty_cases(bad,prepared,fixtures,[case])
+        with self.assertRaises(AssertionError): prepare.validate_dirty_cases(request,prepared,fixtures,[{**case,'operation':'references'}])
+
+    def test_conditional_references_require_current_source_owner_and_signature_absence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); source=root/'A.fs'; source.write_text('let f value = value\n')
+            condition={'id':'formal','sourcePath':str(source),'sourceSha256':prepare.digest(source),
+                'projectPath':str(root/'A.fsproj'),'targetFramework':'net10.0','configuration':'Debug'}
+            owner={'path':condition['projectPath'],'targetFramework':'net10.0','configuration':'Debug','files':[str(source)],'membershipReusable':True}
+            result=prepare.validate_reference_conditions([condition],{'projects':[owner]})
+            self.assertTrue(result[0]['verified'])
+            for changed in [{'files':[str(source),str(root/'A.fsi')]},{'files':[]},{'configuration':'Release'},{'membershipReusable':False}]:
+                with self.assertRaises(AssertionError): prepare.validate_reference_conditions([condition],{'projects':[{**owner,**changed}]})
+            descriptor={'root':str(root),'hashes':{str(source):condition['sourceSha256']}}
+            case={'operation':'references','conditionId':'formal','query':{'file':'A.fs'}}
+            prepare.validate_reference_cases({'referenceConditions':[condition]},descriptor,[case])
+            with self.assertRaises(AssertionError): prepare.validate_reference_cases({},descriptor,[case])
+            source.write_text('let f value = value + value\n')
+            with self.assertRaisesRegex(AssertionError,'source changed'): prepare.validate_reference_conditions([condition],{'projects':[owner]})
+
     @unittest.skipUnless(sys.platform == 'linux', 'Linux Unix socket path regression')
     def test_disposable_editor_directory_ignores_long_inherited_temp_root(self):
         runner_spec=importlib.util.spec_from_file_location('e2eRunner',Path(__file__).with_name('run.py'))
@@ -93,7 +139,7 @@ class PreparationGuards(unittest.TestCase):
                 request.write_text(json.dumps({'schemaVersion':1,'kind':'explicit-project-editor-preparation',
                     'nativeSha256':prepare.digest(native),'producerCli':str(cli),'producerCliSha256':prepare.digest(cli),
                     'helper':str(helper),'helperManifest':str(manifest),'helperManifestSha256':prepare.digest(manifest),
-                    'sourceRepository':str(root),'expectedProjects':[str(output/'Common.Domain.fsproj')],'allowedGeneratedPaths':[]}))
+                    'sourceRepository':str(root),'evaluationRoot':str(output),'expectedProjects':[str(output/'Common.Domain.fsproj')],'allowedGeneratedPaths':[]}))
                 descriptor={'root':str(root),'settings':{'lastValid':'unchanged'},'hashes':{},'directories':[],'missingPaths':[]}
                 original=copy.deepcopy(descriptor)
                 env={'FN_DEVENV':'1','LANG':'current','TEMP':tmp,'TMP':tmp,'TMPDIR':tmp,'FSHARP_NAVIGATOR_TMPDIR':tmp}
