@@ -133,6 +133,17 @@ export class TestCommand extends Command {
       await exec('python3', ['semantic/tests/consumer_membership.py'], { timeout: 300000 });
       return;
     }
+    if(this.layer==='test-project-membership') {
+      if (!process.env.FSHARP_CONTEXT_OUTPUT) throw new Error('FSHARP_CONTEXT_OUTPUT is required for disposable test-project controls.');
+      await exec('python3', ['scripts/dependency-age.py', '--cached']);
+      await exec('python3', ['semantic/tests/test_project_membership.py'], { timeout: 300000 });
+      return;
+    }
+    if(this.layer==='test-project-staleness') {
+      for (const key of ['FSHARP_CONTEXT_OUTPUT', 'FSHARP_CONTEXT_MODEL']) if (!process.env[key]) throw new Error(`${key} is required for disposable native test-project replay.`);
+      await exec('python3', ['semantic/tests/test_project_membership.py', '--staleness-only'], { timeout: 300000 });
+      return;
+    }
     if(this.layer==='shared-coverage') {
       for (const key of ['FSHARP_CONTEXT_MODEL', 'FSHARP_CONTEXT_OUTPUT']) if (!process.env[key]) throw new Error(`${key} is required for the real shared-job coverage regression.`);
       await exec('python3', ['semantic/tests/shared_coverage.py'], { timeout: 300000 });

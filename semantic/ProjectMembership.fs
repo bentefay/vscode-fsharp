@@ -19,6 +19,24 @@ module ProjectMembership =
         isolated &&
         (executedTargets |> Option.exists(fun targets -> not(targets |> Array.exists(fun target -> target.Equals("PlaywrightChmodExecutables",StringComparison.OrdinalIgnoreCase))))) &&
         (Fingerprints.file file).sha256="5d2e092d501c1b4eeaff141eb69e12809f8235290ee7ad0269044cbfb40ddafc"
+    // These exact test-package imports only assign deterministic properties
+    // outside their targets. GenerateProgramFile can change Compile/CompileAfter;
+    // coverage targets can enumerate/copy files or invoke MSBuild. None may run
+    // in a reusable design-time Compile trace. This is not package-name trust.
+    let private reviewedInactiveTestTarget (sdkRoot:string) (file:string) isolated (executedTargets:string array option) =
+        let profile =
+            match Path.GetFileName file with
+            | "Microsoft.CodeCoverage.targets" ->
+                Some("b705fe9195883fad3cb209c6788ef071c1d8fc5d4f088ec89acce98d3955edde",
+                     [|"CopyTraceDataCollectorArtifacts";"ExcludeTraceDataCollectorArtifactsFromWasmBundle";"MsCoverageReferencedPathMaps"|])
+            | "Microsoft.NET.Test.Sdk.targets" ->
+                Some("698aafe94e21f817268516d5c31ba7c98b51fa868d26a5e360047d1d2f363e73",[|"GenerateProgramFile"|])
+            | _ -> None
+        NixProfile.selected sdkRoot && isolated &&
+        (profile |> Option.exists(fun (hash,forbidden) ->
+            (Fingerprints.file file).sha256=hash &&
+            (executedTargets |> Option.exists(fun targets ->
+                targets |> Array.forall(fun target -> forbidden |> Array.forall(fun name -> not(target.Equals(name,StringComparison.OrdinalIgnoreCase))))))))
     // Official workload manifest targets are part of the pinned SDK install,
     // outside sdk/<version>; their actual imported bytes remain hashed.
     let trustedSdkInput (sdkRoot:string) (file:string) =
@@ -102,6 +120,15 @@ module ProjectMembership =
                 reviewedContentTarget sdkRoot file true executedTargets ||
                 not([".fsproj";".csproj";".props";".targets"] |> List.contains(Path.GetExtension(file).ToLowerInvariant())) ||
                 not(Regex.IsMatch(File.ReadAllText file,"(?i)@\\(\\s*(?:Content|_Playwright[A-Za-z_]*)\\b|\\$\\(\\s*PlaywrightPlatform\\b")))
+        // An inactive target alone does not prove its private evaluation state
+        // irrelevant: another import could consume it in source/flag selection.
+        // Literal GenerateProgramFile=false assignments remain allowed.
+        let isolatedTestState =
+            Array.append initialInputs actualImports |> Array.distinct |> Array.forall(fun file ->
+                trustedSdkInput sdkRoot file || not(File.Exists file) ||
+                reviewedInactiveTestTarget sdkRoot file true executedTargets ||
+                (not(importedXml.Contains file) && not([".fsproj";".csproj";".props";".targets"] |> List.contains(Path.GetExtension(file).ToLowerInvariant()))) ||
+                not(Regex.IsMatch(File.ReadAllText file,"(?i)[@$]\\(\\s*(?:_msCoverage[A-Za-z_]*|TraceDataCollectorArtifacts|GeneratedProgramFile|GenerateProgramFile|RemoveExistingMicrosoftNETTestSdkProgram|ProgramCompiles)\\b")))
         let pending=Queue<string>(initialInputs)
         let domains=HashSet<string*bool*string>()
         let diagnostics=ResizeArray<string>()
@@ -138,7 +165,8 @@ module ProjectMembership =
                         let targets=document.Descendants() |> Seq.filter(fun e -> e.Name.LocalName="Target") |> Seq.toArray
                         let neutral=HashSet<XElement>()
                         if nugetRoot<>"" && Paths.within nugetRoot file then
-                            if reviewedContentTarget sdkRoot file isolatedContentState executedTargets then
+                            if reviewedContentTarget sdkRoot file isolatedContentState executedTargets ||
+                               reviewedInactiveTestTarget sdkRoot file isolatedTestState executedTargets then
                                 for element in document.Descendants() do neutral.Add element |> ignore
                             let names=targets |> Array.map(fun e -> let a=e.Attribute(XName.Get "Name") in if isNull a then "" else a.Value) |> Set.ofArray
                             let dependenciesKnown (e:XElement)=
