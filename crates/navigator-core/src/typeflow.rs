@@ -1057,6 +1057,352 @@ impl Workspace {
         )))
     }
 
+    // A deliberately closed source-export envelope. Positive identity is selected
+    // by ordered, fully owned scopes, never by global spelling uniqueness. The
+    // complete external inventories are negative dependencies; partial provider
+    // inventories cannot authorize this route. Unknown syntax/implicit imports
+    // remain blockers, including source instances with no usable summary.
+    fn ordered_source_export(
+        &mut self,
+        path: &str,
+        parsed: &ParsedFile,
+        token: usize,
+        depth: usize,
+    ) -> Result<Option<(Symbol, Option<crate::syntax::PatternDeclaration>)>> {
+        let bare_pattern = parsed.uncertain.iter().any(|u| {
+            u.start == parsed.tokens[token].start
+                && u.name.as_deref() == Some(parsed.tokens[token].text.as_str())
+                && u.reason == "Uppercase pattern requires constructor/literal lookup"
+        });
+        let supported_use = parsed.uncertain.iter().all(|u| {
+            !(u.start <= parsed.tokens[token].start
+                && parsed.tokens[token].start < u.end
+                && u.name
+                    .as_deref()
+                    .is_none_or(|n| n == parsed.tokens[token].text))
+                || bare_pattern
+                    && u.start == parsed.tokens[token].start
+                    && u.reason == "Uppercase pattern requires constructor/literal lookup"
+        });
+        if !self.proof_step(depth)
+            || !supported_use
+            || !self.context_exact(path)
+            || self.ambiguous_instance(path)
+            || !parsed.aliases.is_empty()
+            || !self.ensure_builtins(path)?
+        {
+            return Ok(None);
+        }
+        let pattern = bare_pattern
+            || parsed
+                .pattern_bindings
+                .iter()
+                .any(|p| p.constructor == token);
+        if (parsed.non_value_tokens.contains(&token) && !pattern)
+            || parsed.type_uses.iter().any(|u| u.token == token)
+            || parsed.explicit_constructor_heads.contains(&token)
+        {
+            return Ok(None);
+        }
+        let offset = parsed.tokens[token].start;
+        let leaf = &parsed.tokens[token].text;
+        let qualifier = parsed.qualifier(token);
+        // Relative multicomponent prefixes and abbreviations need their own
+        // captured-prefix proof. Do not infer them from the final component.
+        if qualifier.as_ref().is_some_and(|q| q.contains('.')) {
+            return Ok(None);
+        }
+        let root = qualifier.as_deref().unwrap_or(leaf);
+        if parsed
+            .declarations
+            .iter()
+            .chain(&parsed.potential_bindings)
+            .any(|d| {
+                d.name == root
+                    && d.visible_start <= offset
+                    && offset < d.scope_end
+                    && !(bare_pattern && d.token == token)
+            })
+        {
+            return Ok(None);
+        }
+        let imports = self.effective_imports(path, parsed, token)?;
+        let imports = imports
+            .iter()
+            .filter(|i| i.offset < offset && offset < i.scope_end)
+            .collect::<Vec<_>>();
+        if imports
+            .iter()
+            .any(|i| i.name.is_empty() || i.name.starts_with("global."))
+        {
+            return Ok(None);
+        }
+        let mut names = std::collections::BTreeSet::from([leaf.clone(), root.to_owned()]);
+        for import in &imports {
+            names.extend(import.name.split('.').map(str::to_owned));
+        }
+        let environment = self.import_environment(path).unwrap();
+        // Known assembly opens cannot contribute any of the spellings below:
+        // absence is checked across every selected external declaration domain.
+        if environment.assembly_auto_opens().is_none() {
+            return Ok(None);
+        }
+        for name in &names {
+            // Stronger than a path-specific exclusion: this initial envelope
+            // admits only spellings absent from all selected external domains.
+            if !environment
+                .type_names(&self.index.db, name)?
+                .is_some_and(|v| v.is_empty())
+                || !environment
+                    .term_names(&self.index.db, name)?
+                    .is_some_and(|v| v.is_empty())
+                || !environment
+                    .scope_names(&self.index.db, name)?
+                    .is_some_and(|v| v.is_empty())
+            {
+                return Ok(None);
+            }
+        }
+        let visible = self.visible_files(path);
+        if visible.iter().any(|f| project::signature(f)) {
+            return Ok(None);
+        }
+        let mut paths = std::collections::BTreeSet::new();
+        for name in &names {
+            paths.extend(
+                self.nominal_candidate_paths(name)?
+                    .into_iter()
+                    .filter(|f| visible.contains(f)),
+            );
+        }
+        let mut modules = Vec::new();
+        let mut types = Vec::new();
+        let mut terms = Vec::new();
+        let mut exports = Vec::new();
+        for file in paths {
+            if !self.proof_step(depth + 1) || self.ambiguous_instance(&file) {
+                return Ok(None);
+            }
+            let loaded = if file == path {
+                None
+            } else {
+                Some(self.parsed(&file)?)
+            };
+            let owner = loaded.as_ref().unwrap_or(parsed);
+            // Attributes may contribute implicit names or qualification rules.
+            // A future proof may narrow these blockers; spelling cannot do so.
+            let local_pattern_uncertainty_only = !owner.uncertain.is_empty()
+                && owner.uncertain.iter().all(|u| {
+                    u.reason == "Uppercase pattern requires constructor/literal lookup"
+                        && owner.potential_bindings.iter().any(|d| {
+                            !d.top_level
+                                && owner.tokens[d.token].start == u.start
+                                && u.name.as_deref() == Some(d.name.as_str())
+                        })
+                });
+            if (!owner.supported && !local_pattern_uncertainty_only)
+                || !owner.attributes.is_empty()
+                || !owner.aliases.is_empty()
+            {
+                return Ok(None);
+            }
+            modules.extend(
+                owner
+                    .modules
+                    .iter()
+                    .filter(|m| file != path || m.start < offset)
+                    .map(|m| (file.clone(), m.name.clone(), m.start)),
+            );
+            types.extend(
+                owner
+                    .owned_types
+                    .iter()
+                    .filter(|m| file != path || m.start < offset)
+                    .map(|m| (file.clone(), m.name.clone(), m.start)),
+            );
+            for d in owner
+                .declarations
+                .iter()
+                .filter(|d| d.top_level && (file != path || d.visible_start <= offset))
+            {
+                let Some(scope) = owner.declaration_module(d) else {
+                    return Ok(None);
+                };
+                let full = format!("{scope}.{}", d.name);
+                terms.push(full.clone());
+                if d.name == *leaf
+                    && self.nominal_accessible(
+                        &file,
+                        owner,
+                        d.token,
+                        &d.accessibility,
+                        path,
+                        parsed,
+                        token,
+                    )
+                {
+                    exports.push((
+                        full,
+                        self.source_symbol(&file, owner, d.token, leaf, false, false),
+                        None,
+                    ));
+                }
+            }
+            for d in owner
+                .pattern_declarations
+                .iter()
+                .filter(|d| d.top_level && (file != path || d.scope_start <= offset))
+            {
+                // Active patterns/literals also compete with union cases.
+                terms.push(format!("{}.{}", d.module, d.name));
+                if let Some(owner) = &d.type_owner {
+                    terms.push(format!("{owner}.{}", d.name));
+                }
+                if d.name != *leaf
+                    || d.kind != "union-case"
+                    || !self.nominal_accessible(
+                        &file,
+                        owner,
+                        d.token,
+                        &d.accessibility,
+                        path,
+                        parsed,
+                        token,
+                    )
+                {
+                    continue;
+                }
+                let Some(type_owner) = &d.type_owner else {
+                    return Ok(None);
+                };
+                if owner.type_aliases.iter().any(|a| a.name == *type_owner) {
+                    return Ok(None);
+                }
+                let declared_type = owner
+                    .nominal_declarations
+                    .iter()
+                    .filter(|n| &n.name == type_owner)
+                    .collect::<Vec<_>>();
+                if declared_type.len() != 1
+                    || !self.nominal_accessible(
+                        &file,
+                        owner,
+                        declared_type[0].token,
+                        &declared_type[0].accessibility,
+                        path,
+                        parsed,
+                        token,
+                    )
+                {
+                    continue;
+                }
+                let symbol = self.source_symbol(&file, owner, d.token, leaf, false, false);
+                exports.push((
+                    format!("{type_owner}.{leaf}"),
+                    symbol.clone(),
+                    Some(d.clone()),
+                ));
+                if !d.qualified_only {
+                    exports.push((format!("{}.{leaf}", d.module), symbol, Some(d.clone())));
+                }
+            }
+            if modules.len() + types.len() + terms.len() + exports.len() > 4096 {
+                return Ok(None);
+            }
+        }
+        // Absolute ordinary opens are admitted only when their first component
+        // cannot itself have been captured through an earlier open or binding.
+        // Missing/relative/implicitly supplied open targets remain Unknown.
+        for import in &imports {
+            let first = import.name.split('.').next().unwrap();
+            if modules
+                .iter()
+                .any(|(_, m, _)| m.rsplit('.').next() == Some(first) && m != first)
+                || types
+                    .iter()
+                    .any(|(_, t, _)| t.rsplit('.').next() == Some(first))
+                || terms.iter().any(|t| t.rsplit('.').next() == Some(first))
+                || !modules.iter().any(|(_, m, _)| {
+                    m == &import.name || m.starts_with(&format!("{}.", import.name))
+                })
+            {
+                return Ok(None);
+            }
+        }
+        // A nearer same-file scope can interleave with opens by declaration
+        // order. Leave those existing lexical routes in charge in this envelope.
+        if modules
+            .iter()
+            .chain(types.iter())
+            .any(|(file, m, _)| file == path && m.rsplit('.').next() == Some(root))
+        {
+            return Ok(None);
+        }
+        let mut scopes = imports
+            .iter()
+            .rev()
+            .map(|i| i.name.clone())
+            .collect::<Vec<_>>();
+        let mut current = parsed.module_at(token);
+        while let Some(scope) = current {
+            scopes.push(scope.to_owned());
+            current = scope.rsplit_once('.').map(|p| p.0);
+        }
+        scopes.push(String::new());
+        for scope in scopes {
+            let qualify = |name: &str| {
+                if scope.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{scope}.{name}")
+                }
+            };
+            let selected = if let Some(root) = &qualifier {
+                let full = qualify(root);
+                if terms.iter().any(|t| t == &full) {
+                    return Ok(None);
+                }
+                let ms = modules.iter().filter(|(_, m, _)| m == &full).count();
+                let ts = types.iter().filter(|(_, t, _)| t == &full).count();
+                if ms == 0 && ts == 0 {
+                    continue;
+                }
+                if ms > 1
+                    || ts > 1
+                    || (ms == 1
+                        && ts == 1
+                        && modules.iter().find(|(_, m, _)| m == &full).unwrap().0
+                            != types.iter().find(|(_, t, _)| t == &full).unwrap().0)
+                {
+                    return Ok(None);
+                }
+                format!("{full}.{leaf}")
+            } else {
+                qualify(leaf)
+            };
+            if types.iter().any(|(_, t, _)| t == &selected) {
+                return Ok(None);
+            }
+            let matches = exports
+                .iter()
+                .filter(|(full, _, _)| full == &selected)
+                .collect::<Vec<_>>();
+            if matches.len() == 1 {
+                let (_, symbol, case) = matches[0];
+                // A non-exported competing term still blocks the selected scope.
+                let direct_terms = terms.iter().filter(|t| *t == &selected).count();
+                if direct_terms > 1 || (pattern && case.is_none()) {
+                    return Ok(None);
+                }
+                return Ok(Some((symbol.clone(), case.clone())));
+            }
+            if !matches.is_empty() || qualifier.is_some() || terms.iter().any(|t| t == &selected) {
+                return Ok(None);
+            }
+        }
+        Ok(None)
+    }
+
     // Resolve a declared source case without treating a qualified spelling as
     // an identity. Values, companion modules and unresolved earlier nominal
     // candidates still block this deliberately local envelope.
@@ -1174,13 +1520,26 @@ impl Workspace {
         arity: Option<usize>,
         depth: usize,
     ) -> Result<Option<TypeIdentity>> {
-        let Some(case) = self.qualified_source_case(path, parsed, callee, depth + 1)? else {
-            return Ok(None);
+        let (owner_path, case) =
+            if let Some(case) = self.qualified_source_case(path, parsed, callee, depth + 1)? {
+                (path.to_owned(), case)
+            } else if let Some((symbol, Some(case))) =
+                self.ordered_source_export(path, parsed, callee, depth + 1)?
+            {
+                (symbol.path, case)
+            } else {
+                return Ok(None);
+            };
+        let loaded = if owner_path == path {
+            None
+        } else {
+            Some(self.parsed(&owner_path)?)
         };
+        let owner = loaded.as_ref().unwrap_or(parsed);
         if case.kind != "union-case" {
             return Ok(None);
         }
-        let Some(payload) = parsed
+        let Some(payload) = owner
             .union_case_payloads
             .iter()
             .find(|p| p.case_token == case.token)
@@ -1196,7 +1555,7 @@ impl Workspace {
         let Some(field) = payload.fields.get(position) else {
             return Ok(None);
         };
-        self.named_type(path, parsed, field.token, &field.type_name, depth + 1)
+        self.named_type(&owner_path, owner, field.token, &field.type_name, depth + 1)
     }
     // Check the complete selected type-name inventory as well as the
     // primitive abbreviations. An opened library can itself define `string`.
@@ -1830,6 +2189,12 @@ impl Workspace {
         token: usize,
     ) -> Result<Option<Symbol>> {
         let symbol = self.reference_binding(path, parsed, token)?;
+        let symbol = if symbol.is_none() {
+            self.ordered_source_export(path, parsed, token, 0)?
+                .map(|(s, _)| s)
+        } else {
+            symbol
+        };
         if let Some(candidate) = parsed
             .expression_type_candidates
             .iter()
@@ -2618,7 +2983,7 @@ impl Workspace {
         if let Some(pattern) = parsed
             .pattern_bindings
             .iter()
-            .find(|p| p.binding == binding && parsed.qualifier(p.constructor).is_some())
+            .find(|p| p.binding == binding)
         {
             return self.qualified_union_payload(
                 path,
@@ -5470,6 +5835,282 @@ mod tests {
     }
     fn certify_type_names(path: &PathBuf, ws: &mut Workspace, names: Value) {
         certify_type_environment(path, ws, names, json!({}));
+    }
+    fn ordered_source_fixture(source: &str, files: &[(&str, &str)]) -> (PathBuf, Workspace) {
+        let (path, mut ws) = workspace(source);
+        let mut compile = String::new();
+        for (name, text) in files {
+            fs::write(path.join(name), text).unwrap();
+            compile.push_str(&format!("<Compile Include=\"{name}\"/>"));
+        }
+        compile.push_str("<Compile Include=\"Main.fs\"/>");
+        fs::write(
+            path.join("Main.fsproj"),
+            format!("<Project><ItemGroup>{compile}</ItemGroup></Project>"),
+        )
+        .unwrap();
+        certify_type_names(&path, &mut ws, json!({}));
+        (path, ws)
+    }
+    #[test]
+    fn ordered_source_open_order_selects_owner_not_global_spelling() {
+        for reverse in [false, true] {
+            let opens = if reverse {
+                "open Second\nopen First"
+            } else {
+                "open First\nopen Second"
+            };
+            let source=format!("module Consumer\n{opens}\nlet v = State.Done\nlet f = State.check\nlet useState s = match s with | Done -> 1\n");
+            let (path, mut ws) = ordered_source_fixture(
+                &source,
+                &[
+                    (
+                        "First.fs",
+                        "module First\ntype State = | Done\nmodule State =\n    let check = 1\n",
+                    ),
+                    (
+                        "Second.fs",
+                        "module Second\ntype State = | Done\nmodule State =\n    let check = 2\n",
+                    ),
+                ],
+            );
+            for (line, name, decl, col, end) in [
+                (3, "Done", 1, 15, 19),
+                (4, "check", 3, 8, 13),
+                (5, "Done", 1, 15, 19),
+            ] {
+                let result = query(
+                    &mut ws,
+                    &path,
+                    "navigation/definition",
+                    line,
+                    source.lines().nth(line).unwrap().find(name).unwrap(),
+                );
+                assert_eq!(
+                    result["completeness"], "exact",
+                    "{reverse} {line} {name}: {result}"
+                );
+                assert_eq!(
+                    result["locations"],
+                    json!([{"uri":project::uri(path.join(if reverse {"First.fs"} else {"Second.fs"}).to_str().unwrap()),"range":{"start":{"line":decl,"character":col},"end":{"line":decl,"character":end}}}])
+                );
+            }
+            drop(ws);
+            fs::remove_dir_all(path).unwrap();
+        }
+    }
+    #[test]
+    fn ordered_source_ambiguity_unknown_and_competing_scopes_refuse() {
+        for variant in [
+            "duplicate",
+            "private-type",
+            "private-module",
+            "alias-owner",
+            "unknown-source",
+            "attribute",
+            "missing-open",
+            "relative-root",
+            "companion-term",
+            "literal",
+        ] {
+            let base = "module First\ntype State = | Done\nmodule State =\n    let check = 1\n";
+            let data = match variant {
+                "private-type" => base.replace("type State", "type private State"),
+                "private-module" => base.replace("module First", "module private First"),
+                "alias-owner" => "module First\ntype State = Other\n".into(),
+                "unknown-source" => base.replace("module First", "module rec First"),
+                "attribute" => format!("[<RequireQualifiedAccess>]\n{base}"),
+                "companion-term" => format!("{base}    let Done = 2\n"),
+                "literal" => format!("{base}    [<Literal>]\n    let Done = 2\n"),
+                _ => base.into(),
+            };
+            let other = match variant {
+                "duplicate" => base,
+                "relative-root" => "module Second\nmodule First =\n    type State = | Done\n",
+                _ => "module Other\nlet unused = 1\n",
+            };
+            let source = format!(
+                "module Consumer\nopen {}\nlet value = State.Done\n",
+                if variant == "missing-open" {
+                    "Missing"
+                } else {
+                    "First"
+                }
+            );
+            let (path, mut ws) =
+                ordered_source_fixture(&source, &[("Data.fs", &data), ("Other.fs", other)]);
+            let answer = query(&mut ws, &path, "navigation/definition", 2, 18);
+            assert_ne!(answer["completeness"], "exact", "{variant}: {answer}");
+            drop(ws);
+            fs::remove_dir_all(path).unwrap();
+        }
+    }
+    #[test]
+    fn ordered_source_overlay_rebinds_and_preserves_declaring_payload_scope() {
+        let source="module Consumer\nopen First\ntype Payload = { Other:int }\nlet read state = match state with | Active p -> p.Flag\n";
+        let data = "module First\ntype Payload = { Flag:int }\ntype State = Active of Payload\n";
+        let (path, mut ws) = ordered_source_fixture(source, &[("Data.fs", data)]);
+        let column = source.lines().nth(3).unwrap().find("Flag").unwrap();
+        for (version, prefix) in [(1, ""), (2, "// shifted\n"), (3, "")] {
+            ws.dispatch("document/change",&json!({"path":path.join("Data.fs"),"text":format!("{prefix}{data}"),"version":version})).unwrap();
+            let answer = query(&mut ws, &path, "navigation/definition", 3, column);
+            assert_eq!(answer["completeness"], "exact", "{answer}");
+            assert_eq!(
+                answer["locations"],
+                json!([{"uri":project::uri(path.join("Data.fs").to_str().unwrap()),"range":{"start":{"line":if prefix.is_empty(){1}else{2},"character":17},"end":{"line":if prefix.is_empty(){1}else{2},"character":21}}}])
+            );
+        }
+        ws.dispatch(
+            "document/change",
+            &json!({"path":path.join("Data.fs"),"text":data.replace("Flag","Changed"),"version":4}),
+        )
+        .unwrap();
+        let answer = query(&mut ws, &path, "navigation/definition", 3, column);
+        assert_ne!(
+            answer["completeness"], "exact",
+            "Old field target must not survive a source rebind: {answer}"
+        );
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn ordered_source_cross_file_cases_modules_and_payloads() {
+        let source = "module Consumer\nopen Domain.Types\nlet finish (p: Payload) = State.Done p\nlet empty (p: Payload) = State.isEmpty p\nlet read (state: State) =\n    match state with\n    | Active s -> s.Flag\n    | Done s -> s.Flag\n";
+        let (path, mut ws) = workspace(source);
+        fs::write(path.join("Data.fs"), "module Domain.Types\ntype Payload = { Flag: int }\ntype State =\n    | Active of Payload\n    | Done of Payload\nmodule State =\n    let isEmpty (s: Payload) = s.Flag\n").unwrap();
+        fs::write(path.join("Main.fsproj"), "<Project><ItemGroup><Compile Include=\"Data.fs\"/><Compile Include=\"Main.fs\"/></ItemGroup></Project>").unwrap();
+        certify_type_names(&path, &mut ws, json!({}));
+        let inventory = ws.builtin_path.as_ref().unwrap();
+        let mut env: Value = serde_json::from_slice(&fs::read(inventory).unwrap()).unwrap();
+        env["assemblyAutoOpens"] = json!([{"modulePath":"External.Unrelated"}]);
+        fs::write(inventory, env.to_string()).unwrap();
+        for (line, name, target_line, start, end) in [
+            (2, "Done", 4, 6, 10),
+            (3, "isEmpty", 6, 8, 15),
+            (6, "Active", 3, 6, 12),
+            (6, "Flag", 1, 17, 21),
+        ] {
+            let col = source.lines().nth(line).unwrap().find(name).unwrap();
+            let result = query(&mut ws, &path, "navigation/definition", line, col);
+            assert_eq!(result["completeness"], "exact", "{name}: {result}");
+            assert_eq!(
+                result["locations"],
+                json!([{"uri":project::uri(path.join("Data.fs").to_str().unwrap()),"range":{"start":{"line":target_line,"character":start},"end":{"line":target_line,"character":end}}}])
+            );
+        }
+        assert_eq!(ws.index.counters.helper_starts, 0);
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn ordered_source_lexical_qualifier_capture_blocks_export_fallback() {
+        for source in [
+            "module Consumer\nopen First\nlet read State = State.Done\n",
+            "module Consumer\nopen First\nlet read arg =\n    let State = arg\n    State.Done\n",
+        ] {
+            let (path, mut ws) = ordered_source_fixture(
+                source,
+                &[("Data.fs", "module First\ntype State = | Done\n")],
+            );
+            let (line, text) = source
+                .lines()
+                .enumerate()
+                .find(|(_, line)| line.contains("State.Done"))
+                .unwrap();
+            let answer = query(
+                &mut ws,
+                &path,
+                "navigation/definition",
+                line,
+                text.find("Done").unwrap(),
+            );
+            assert_ne!(
+                answer["completeness"], "exact",
+                "An unresolved lexical receiver cannot become a source union qualifier: {answer}"
+            );
+            drop(ws);
+            fs::remove_dir_all(path).unwrap();
+        }
+    }
+    #[test]
+    fn ordered_source_lowercase_module_qualifier_cannot_bypass_local_receiver() {
+        let source = "module Consumer\nopen First\nlet read owner = owner.value\n";
+        let (path, mut ws) = ordered_source_fixture(
+            source,
+            &[(
+                "Data.fs",
+                "module First\nmodule owner =\n    let value = 1\n",
+            )],
+        );
+        let answer = query(&mut ws, &path, "navigation/definition", 2, 23);
+        assert_ne!(
+            answer["completeness"], "exact",
+            "A lexical receiver is not a module owner: {answer}"
+        );
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn ordered_source_partial_provider_inventory_cannot_authorize_any_shape() {
+        let source = "module Consumer\nopen Domain.Types\nlet finish p = State.Done p\nlet empty p = State.isEmpty p\nlet read state = match state with | Active s -> s.Flag\n";
+        let data = "module Domain.Types\ntype Payload = { Flag: int }\ntype State = Active of Payload | Done of Payload\nmodule State =\n    let isEmpty (s: Payload) = s.Flag\n";
+        let (path, mut ws) = ordered_source_fixture(source, &[("Data.fs", data)]);
+        let inventory = ws.builtin_path.as_ref().unwrap();
+        let mut env: Value = serde_json::from_slice(&fs::read(inventory).unwrap()).unwrap();
+        env["schemaVersion"] = json!(3);
+        env["environmentCoverageVersion"] = json!(1);
+        env["certificateScope"] = json!("scoped-external-declaration-inventory-v1");
+        env["completeness"] = json!("partial");
+        env["typeNameInventory"] = json!("known-external-type-declarations");
+        env["scopeNameInventory"] = json!("known-external-namespace-and-module-declarations");
+        env["termNameInventory"] = json!("known-external-expression-bindings");
+        env["referenceBindings"][0]["assemblyName"] = json!("Certificate");
+        env["referenceBindings"][0]["isWorkspace"] = json!(false);
+        env["unknownDomains"] = json!([{"assemblyIdentity":{"assemblyPath":path.join("Certificate.dll"),"assemblyName":"Certificate","fullName":"Certificate"},"reason":"type-provider","providerRoot":"External.Provider","observedNamespace":"External","coverage":{"namespaceExports":"unknown","autoOpenExports":"unknown","nestedTypes":"unknown","members":"unknown"}}]);
+        fs::write(inventory, env.to_string()).unwrap();
+        for (line, name) in [(2, "Done"), (3, "isEmpty"), (4, "Active"), (4, "Flag")] {
+            let col = source.lines().nth(line).unwrap().find(name).unwrap();
+            for method in ["navigation/definition", "navigation/references"] {
+                let answer = query(&mut ws, &path, method, line, col);
+                assert_ne!(answer["completeness"], "exact", "{method} {name}: {answer}");
+            }
+        }
+        assert_eq!(ws.index.counters.helper_starts, 0);
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn ordered_source_selected_owner_does_not_fall_through_to_an_older_open() {
+        let source = "module Consumer\nopen First\nopen Second\nlet value = State.Done\n";
+        let (path, mut ws) = ordered_source_fixture(
+            source,
+            &[
+                ("First.fs", "module First\ntype State = | Done\n"),
+                ("Second.fs", "module Second\ntype State = | Other\n"),
+            ],
+        );
+        let answer = query(&mut ws, &path, "navigation/definition", 3, 18);
+        assert_ne!(
+            answer["completeness"], "exact",
+            "An absent member cannot select an older owner: {answer}"
+        );
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn ordered_source_later_compile_inputs_cannot_supply_an_owner() {
+        let source = "module Consumer\nopen First\nlet value = State.Done\n";
+        let (path, mut ws) = workspace(source);
+        fs::write(path.join("Later.fs"), "module First\ntype State = | Done\n").unwrap();
+        fs::write(path.join("Main.fsproj"),"<Project><ItemGroup><Compile Include=\"Main.fs\"/><Compile Include=\"Later.fs\"/></ItemGroup></Project>").unwrap();
+        certify_type_names(&path, &mut ws, json!({}));
+        let answer = query(&mut ws, &path, "navigation/definition", 2, 18);
+        assert_ne!(
+            answer["completeness"], "exact",
+            "A later compile input is invisible: {answer}"
+        );
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
     }
     #[test]
     fn document_candidate_budget_rejection_is_incomplete_not_name_absence() {
