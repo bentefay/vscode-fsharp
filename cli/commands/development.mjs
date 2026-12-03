@@ -113,6 +113,18 @@ export class TestCommand extends Command {
         'semantic/tests/nix_elf.fsx', path.join(root, 'semantic/bin/Release/net10.0/FSharpNavigator.Semantic.dll')]);
       return;
     }
+    if(this.layer==='context-validation') {
+      for (const key of ['FSHARP_CONTEXT_ROOT', 'FSHARP_CONTEXT_MODEL']) if (!process.env[key]) throw new Error(`${key} is required for the actual context validation gate.`);
+      // Cargo's test launcher injects LD_LIBRARY_PATH. Run its compiled test
+      // executable directly in the same pinned environment as preparation;
+      // never relax the live loader-selector certificate to accommodate Cargo.
+      const built = await exec('cargo', ['test', '-p', 'navigator-core', '--locked', '--no-run', '--message-format=json'], { capture: true });
+      const executable = built.split('\n').filter(line => line.startsWith('{')).map(line => JSON.parse(line))
+        .find(row => row.reason === 'compiler-artifact' && row.profile?.test && row.target?.name === 'navigator_core' && row.executable)?.executable;
+      if (!executable) throw new Error('Cargo did not produce the native context test executable.');
+      await exec(executable, ['project::preparation::tests::actual_context_job_revalidates_inside_foreground_budget', '--ignored', '--nocapture']);
+      return;
+    }
     if(this.layer==='project-evaluation') {
       if (!process.env.FSHARP_CONTEXT_OUTPUT) throw new Error('FSHARP_CONTEXT_OUTPUT is required for the explicit disposable producer qualification.');
       await exec('python3', ['scripts/dependency-age.py', '--cached']);

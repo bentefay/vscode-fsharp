@@ -198,6 +198,30 @@ mod tests {
             MAX_DIGESTS as u64 + 2
         );
     }
+    #[test]
+    fn expensive_digests_survive_small_inputs_without_increasing_the_descriptor_cap() {
+        let tmp = Temp::new();
+        let bytes = vec![7u8; 1024 * 1024];
+        let large = tmp.file("large", &bytes);
+        let mut generation = Generation::default();
+        generation
+            .verify_file(&large, &hash(&bytes), false)
+            .unwrap();
+        for i in 0..MAX_DIGESTS * 2 {
+            let path = tmp.file(&i.to_string(), b"x");
+            generation.verify_file(&path, &hash(b"x"), false).unwrap();
+        }
+        assert_eq!(generation.retained_digests(), MAX_DIGESTS);
+        let before = generation.metrics().bytes_hashed;
+        generation
+            .verify_file(&large, &hash(&bytes), false)
+            .unwrap();
+        assert_eq!(generation.metrics().bytes_hashed, before);
+        fs::write(&large, b"mutated").unwrap();
+        assert!(generation
+            .verify_file(&large, &hash(&bytes), false)
+            .is_err());
+    }
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -264,6 +288,10 @@ struct Entry {
 impl Generation {
     pub fn metrics(&self) -> Metrics {
         self.metrics
+    }
+
+    pub fn retained_digests(&self) -> usize {
+        self.digests.len()
     }
 
     pub fn ensure_active(&self) -> Result<()> {
@@ -407,8 +435,21 @@ impl Generation {
             if let Some(position) = self.recent.iter().position(|item| item == &key) {
                 self.recent.remove(position);
             } else if self.digests.len() >= MAX_DIGESTS {
-                if let Some(oldest) = self.recent.pop_front() {
-                    self.digests.remove(&oldest);
+                // Keep expensive validated inputs (notably locale archives)
+                // across a background-to-publication replay. The descriptor
+                // cap is unchanged; equally sized entries retain LRU behavior.
+                let victim = self
+                    .recent
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, item)| item.size)
+                    .map(|(position, item)| (position, item.clone()));
+                if let Some((position, victim)) = victim {
+                    if key.size < victim.size {
+                        return Ok(digest);
+                    }
+                    self.recent.remove(position);
+                    self.digests.remove(&victim);
                 }
             }
             self.recent.push_back(key.clone());

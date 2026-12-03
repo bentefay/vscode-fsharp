@@ -9,6 +9,8 @@ use std::{
     io::{BufReader, Read},
     path::Path,
 };
+#[path = "environment_coverage.rs"]
+mod coverage;
 #[path = "inventory.rs"]
 mod inventory;
 
@@ -46,6 +48,7 @@ pub(crate) struct Environment {
     pub load_metrics: LoadMetrics,
     scopes_complete: bool,
     terms_complete: bool,
+    names_complete: bool,
     prepared: Option<crate::prepared::PreparedDatabase>,
 }
 fn stamp(path: &str) -> Option<String> {
@@ -176,14 +179,10 @@ impl Environment {
     }
     fn validate_header(data: &Value) -> Result<(Vec<Input>, u64)> {
         anyhow::ensure!(
-            data["schemaVersion"] == 2
-                && data["kind"] == "builtin-environment"
-                && data["completeness"] == "exact"
-                && data["factsVersion"] == 2
-                && data["typeNameInventory"] == "all-external-type-declarations"
-                && data["certificateScope"] == "selected-reference-declaration-inventory",
-            "Import environment is not a complete supported certificate"
+            data["kind"] == "builtin-environment" && data["factsVersion"] == 2,
+            "Import environment is not a supported certificate"
         );
+        coverage::validate(data)?;
         crate::producer_contract::validate(&data)?;
         let inputs = data["inputHashes"]
             .as_array()
@@ -279,10 +278,11 @@ impl Environment {
         let scopes_complete =
             data["scopeNameInventory"] == "all-external-namespace-and-module-declarations";
         let terms_complete = data["termNameInventory"] == "all-external-expression-bindings";
+        let names_complete = coverage::validate(&data)?;
         let mut retained = serde_json::Map::new();
         let mut data = data;
         if let Some(object) = data.as_object_mut() {
-            for key in ["types", "patterns", "assemblyAutoOpens"] {
+            for key in ["types", "patterns", "assemblyAutoOpens", "unknownDomains"] {
                 if let Some(value) = object.remove(key) {
                     retained.insert(key.into(), value);
                 }
@@ -297,6 +297,7 @@ impl Environment {
             load_metrics: metrics,
             scopes_complete,
             terms_complete,
+            names_complete,
             prepared,
         })
     }
@@ -386,6 +387,9 @@ impl Environment {
         Ok(true)
     }
     pub fn unique_type(&self, name: &str, arity: usize) -> Option<Value> {
+        if !self.names_complete {
+            return None;
+        }
         let entries = self.data["types"][name].as_array()?;
         let entries = entries
             .iter()
@@ -398,6 +402,9 @@ impl Environment {
         }
     }
     pub fn unique_pattern(&self, name: &str) -> Option<Value> {
+        if !self.names_complete {
+            return None;
+        }
         let entries = self.data["patterns"][name].as_array()?;
         if entries.len() == 1 && entries[0]["isBuiltin"] == true {
             Some(entries[0].clone())
@@ -407,7 +414,53 @@ impl Environment {
     }
     /// None means the certificate cannot establish negative nominal lookup.
     pub fn type_names(&self, db: &rusqlite::Connection, name: &str) -> Result<Option<Vec<Value>>> {
+        if !self.names_complete {
+            return Ok(None);
+        }
         inventory::lookup(self.lookup_db(db)?, &self.fingerprint, name)
+    }
+    /// Positive declarations only. Empty rows NEVER prove absence when provider
+    /// exposure is unknown. Callers need an independent precedence/coverage proof.
+    pub fn known_type_names(
+        &self,
+        db: &rusqlite::Connection,
+        name: &str,
+    ) -> Result<Option<Vec<Value>>> {
+        inventory::lookup(self.lookup_db(db)?, &self.fingerprint, name)
+    }
+    pub fn has_unknown_provider_domains(&self) -> bool {
+        !self.names_complete
+    }
+    pub fn unknown_provider_domains(&self) -> &[Value] {
+        self.data["unknownDomains"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+    /// Known static declarations; no complete namespace or AutoOpen claim.
+    pub fn known_scope_names(
+        &self,
+        db: &rusqlite::Connection,
+        name: &str,
+    ) -> Result<Option<Vec<Value>>> {
+        inventory::lookup_domain(
+            self.lookup_db(db)?,
+            &self.fingerprint,
+            name,
+            inventory::Domain::Scopes,
+        )
+    }
+    pub fn known_term_names(
+        &self,
+        db: &rusqlite::Connection,
+        name: &str,
+    ) -> Result<Option<Vec<Value>>> {
+        inventory::lookup_domain(
+            self.lookup_db(db)?,
+            &self.fingerprint,
+            name,
+            inventory::Domain::Terms,
+        )
     }
     /// None is unknown domain coverage; an empty vector certifies absence.
     pub fn scope_names(&self, db: &rusqlite::Connection, name: &str) -> Result<Option<Vec<Value>>> {
@@ -462,6 +515,70 @@ mod tests {
         ));
         fs::create_dir_all(&path).unwrap();
         path
+    }
+    #[test]
+    fn scoped_provider_rows_preserve_positive_identity_but_never_prove_absence() {
+        let root = fixture();
+        let input = root.join("Provider.dll");
+        let path = root.join("environment.json");
+        fs::write(&input, b"provider").unwrap();
+        let identity = serde_json::json!({"assemblyPath":input,"assemblyName":"Provider","fullName":"Provider, Version=1.0.0.0"});
+        let mut value = serde_json::json!({"schemaVersion":3,"factsVersion":2,"kind":"builtin-environment",
+            "environmentCoverageVersion":1,"certificateScope":coverage::SCOPED_CONTRACT,"completeness":"partial",
+            "typeNameInventory":"known-external-type-declarations","scopeNameInventory":"known-external-namespace-and-module-declarations","termNameInventory":"known-external-expression-bindings",
+            "inputHashes":[{"path":input,"sha256":digest(input.to_str().unwrap()).unwrap()}],
+            "referenceBindings":[{"path":input,"assemblyName":"Provider","identity":"Provider, Version=1.0.0.0","isWorkspace":false}],"workspaceAssemblies":[],
+            "unknownDomains":[{"assemblyIdentity":identity,"reason":"type-provider","providerRoot":"Example.JsonProvider","observedNamespace":"Example","coverage":{"namespaceExports":"unknown","autoOpenExports":"unknown","nestedTypes":"unknown","members":"unknown"}}],
+            "types":{"int":[{"isBuiltin":true,"genericArity":0}]},"patterns":{"Some":[{"isBuiltin":true}]},"assemblyAutoOpens":[],
+            "typeNames":{"Shadow":[{"identity":identity}]},"scopeNames":{"Example":[{"sourceFullName":"Example"}]},"termNames":{"Shadow":[{"identity":identity}]}});
+        value.as_object_mut().unwrap().extend(
+            crate::producer_contract::certificate()
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        value["schemaVersion"] = serde_json::json!(3);
+        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        for _ in 0..2 {
+            let environment = Environment::load(path.to_str().unwrap(), &mut db).unwrap();
+            assert!(environment.has_unknown_provider_domains());
+            assert_eq!(environment.unknown_provider_domains().len(), 1);
+            assert_eq!(
+                environment
+                    .known_type_names(&db, "Shadow")
+                    .unwrap()
+                    .unwrap()[0]["identity"],
+                identity
+            );
+            assert_eq!(
+                environment
+                    .known_scope_names(&db, "Example")
+                    .unwrap()
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert_eq!(
+                environment
+                    .known_term_names(&db, "Shadow")
+                    .unwrap()
+                    .unwrap()
+                    .len(),
+                1
+            );
+            for name in ["Shadow", "Missing", "Example", "JsonProvider"] {
+                assert!(environment.type_names(&db, name).unwrap().is_none());
+                assert!(environment.scope_names(&db, name).unwrap().is_none());
+                assert!(environment.term_names(&db, name).unwrap().is_none());
+            }
+            assert!(environment.unique_type("int", 0).is_none());
+            assert!(environment.unique_pattern("Some").is_none());
+            assert!(environment.assembly_auto_opens().is_none());
+        }
+        fs::write(&input, b"changed provider").unwrap();
+        assert!(Environment::load(path.to_str().unwrap(), &mut db).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn complete_disk_inventory_reuses_rows_but_revalidates_dependency_contents() {

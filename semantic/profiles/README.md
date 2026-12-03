@@ -50,17 +50,20 @@ helper-tree RSS 355,618,816 bytes and 109 cumulative observed processes. These
 are preparation measurements, not query cost or a hard memory limit.
 
 Common.Domain's complete external inventory refuses FSharp.Data 8.2.0's
-`JsonProvider` (`IsProvided=true`). This guard is retained. A selected actual
+`JsonProvider` (`IsProvided=true`). A [separately versioned partial inventory](scoped-context.md)
+now preserves six unknown provider domains and succeeds in native preparation;
+it does not claim the old complete inventory. A selected actual
 NodaTime 3.3.7 catalog exports 1,781 declarations and imports into Rust's validated
 artifact, but that does not certify the complete Common.Domain import inventory.
-A disposable ordinary project completes `prepare --native-index`; this does not
+A disposable ordinary project also completes `prepare --native-index`; this does not
 establish that the actual Calls definitions or consumer reference closure work.
 
 The pinned locale archive is about 223 MiB. Cold/restarted provider queries can
 reach the existing foreground certificate budget before validation finishes;
-explicit `workspace/index` validates the context outside that budget. No limit
-was raised. Prepared-context activation needs an explicit bounded hydration
-workflow before it can offer a reliable editor action. The actual five-Calls
+explicit `workspace/index` validates the context outside that budget. The new
+native validation job validates Common.Domain in the background and replays its
+certificates within the existing foreground budget. No limit was raised. Workspace
+readiness/continuation integration remains separate from that tested API. The actual five-Calls
 cross-file gate, complete reverse-consumer references and packaged editor remain
 blocked. No automatic project tool execution, normal-profile settings change,
 implicit FCS fallback or editor action is introduced.

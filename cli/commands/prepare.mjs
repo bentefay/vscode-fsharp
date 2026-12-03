@@ -4,6 +4,12 @@ import path from 'node:path';
 import { exec, root } from '../lib/process.mjs';
 
 const absolute = file => path.resolve(process.env.FN_INVOCATION_CWD || root, file);
+function scopedEnvironment(artifact) {
+  return artifact.schemaVersion === 3 && artifact.kind === 'builtin-environment'
+    && artifact.environmentCoverageVersion === 1 && artifact.certificateScope === 'scoped-external-declaration-inventory-v1'
+    && artifact.completeness === 'partial' && Array.isArray(artifact.unknownDomains)
+    && artifact.unknownDomains.length > 0 && artifact.unknownDomains.length <= 256;
+}
 // Early workflow check; Rust independently enforces this semantic policy before
 // accepting facts. Provenance is not authentication of an untrusted producer.
 let nixMetadataProfile;
@@ -21,7 +27,7 @@ async function requireMetadataContract(artifact) {
     && producer.compilerProfile?.assemblyIdentity === 'FSharp.Compiler.Service, Version=43.12.400.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a'
     && producer.compilerProfile?.informationalVersion === '43.12.400-servicing.26379.115+14fbf8d5271c98133561eb55185fdb05b286f578';
   const components = { declarations: 2, typeNames: 1, scopeNames: 1, termNames: 1, xmlDocumentation: 2, xmlSelection: 1, callables: 1 };
-  if (artifact.schemaVersion !== 2 || artifact.metadataCertificateVersion !== 1 || producer?.contract !== 'fsharp-navigator.binary-facts' || producer.algorithmId !== 'binary-facts-v2'
+  if ((artifact.schemaVersion !== 2 && !scopedEnvironment(artifact)) || artifact.metadataCertificateVersion !== 1 || producer?.contract !== 'fsharp-navigator.binary-facts' || producer.algorithmId !== 'binary-facts-v2'
       || !(legacy || nix)
       || Object.entries(components).some(([key,value]) => producer.componentVersions?.[key] !== value)
       || Object.keys(producer.componentVersions || {}).length !== Object.keys(components).length
@@ -140,7 +146,14 @@ async function exportEnvironment(helper, model, timeout, metrics, filename) {
     catch (error) { if (error.code !== 'ENOENT' || !owned.has(path.resolve(file))) throw error; }
   }
   const environment = await request(helper, 'metadata/environment', { referencePaths: existing, workspaceAssemblyPaths: [...owned] }, timeout, metrics);
-  if (environment.completeness !== 'exact' || environment.factsVersion !== 2 || environment.typeNameInventory !== 'all-external-type-declarations' || environment.scopeNameInventory !== 'all-external-namespace-and-module-declarations' || environment.termNameInventory !== 'all-external-expression-bindings') throw new Error('Helper did not certify the complete selected import environment.');
+  const complete = environment.schemaVersion === 2 && environment.completeness === 'exact'
+    && environment.typeNameInventory === 'all-external-type-declarations'
+    && environment.scopeNameInventory === 'all-external-namespace-and-module-declarations'
+    && environment.termNameInventory === 'all-external-expression-bindings';
+  const scoped = scopedEnvironment(environment) && environment.typeNameInventory === 'known-external-type-declarations'
+    && environment.scopeNameInventory === 'known-external-namespace-and-module-declarations'
+    && environment.termNameInventory === 'known-external-expression-bindings';
+  if (environment.factsVersion !== 2 || !(complete || scoped)) throw new Error('Helper did not certify supported selected import-environment coverage.');
   await requireMetadataContract(environment);
   await writeJson(filename, environment);
   return environment;
@@ -229,7 +242,7 @@ export class EnvironmentExportCommand extends ProjectOptions {
     const { helper, params, timeout, metrics } = await this.helperContext();
     const model = this.model ? JSON.parse(await readFile(absolute(this.model), 'utf8')) : await request(helper, 'workspace/evaluate', params, timeout, metrics);
     const environment = await exportEnvironment(helper, model, timeout, metrics, absolute(this.output));
-    console.log(`Certified ${environment.visitedEntities} external declarations: ${absolute(this.output)}`);
+    console.log(`Exported ${environment.visitedEntities} external declarations (${environment.completeness}; ${environment.unknownDomains?.length || 0} unknown provider domains): ${absolute(this.output)}`);
   }
 }
 export class PrepareCommand extends ProjectOptions {
@@ -261,13 +274,15 @@ export class PrepareCommand extends ProjectOptions {
     let catalogFile = path.join(output, 'libraries.json');
     let environmentFile = path.join(output, 'builtins.json');
     let catalog;
+    let environment;
     if (this.sharedContext) {
       const shared = await exportSharedExperiment(helper, model, this.assemblies, timeout, metrics, output, Number(this.sharedMemoryMb));
       catalogFile = shared.catalogPath; environmentFile = shared.environmentPath;
       catalog = { symbolCount: shared.catalogSymbols, shardCount: shared.catalogShards };
     } else {
       catalog = await exportCatalog(helper, model, this.assemblies, timeout, metrics, catalogFile, Number(this.batchSize));
-      await exportEnvironment(helper, model, timeout, metrics, environmentFile);
+      environment = await exportEnvironment(helper, model, timeout, metrics, environmentFile);
+      if (scopedEnvironment(environment) && !this.nativeIndex) throw new Error('Scoped provider context requires --native-index; no editor settings were generated.');
     }
     const settings = { 'fsharpNavigator.mode': 'indexed', 'fsharpNavigator.evaluatedModelPath': modelFile, 'fsharpNavigator.libraryCatalogPath': catalogFile, 'fsharpNavigator.builtinEnvironmentPath': environmentFile };
     if (this.nativeIndex) {
@@ -287,6 +302,6 @@ export class PrepareCommand extends ProjectOptions {
       settings['fsharpNavigator.semanticSnapshotPath'] = snapshotFile;
     }
     await writeJson(path.join(output, 'settings.json'), settings);
-    console.log(JSON.stringify({ output, projects: model.projects.length, declarations: catalog.symbolCount, settings, preparation: 'explicit one-shot helper; indexed navigation starts no compiler' }, null, 2));
+    console.log(JSON.stringify({ output, projects: model.projects.length, declarations: catalog.symbolCount, environmentCompleteness: environment?.completeness || 'exact', unknownProviderDomains: environment?.unknownDomains?.length || 0, settings, preparation: 'explicit one-shot helper; indexed navigation starts no compiler' }, null, 2));
   }
 }

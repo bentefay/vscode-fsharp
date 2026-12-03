@@ -89,6 +89,7 @@ module MetadataEnvironment =
         let scopeKeys=HashSet<string*string*string*string>()
         let termKeys=HashSet<string*string*string*string*string>()
         let assemblyAutoOpens=ResizeArray<obj>()
+        let unknownDomains=ResizeArray<obj>()
         let add (map:Dictionary<string,ResizeArray<obj>>) name value =
             if String.IsNullOrEmpty name then failwith "Empty declaration name in import environment"
             if not(map.ContainsKey name) then map[name] <- ResizeArray()
@@ -126,7 +127,15 @@ module MetadataEnvironment =
                 let rec walk (entity:FSharpEntity) =
                     visited <- visited+1
                     if visited>1000000 then failwith "Declaration inventory limit exceeded"
-                    if entity.IsProvided || entity.IsUnresolved then failwith $"Provided or unresolved environment declaration: {file}: {entity.DisplayName} (provided={entity.IsProvided}, unresolved={entity.IsUnresolved})"
+                    if entity.IsUnresolved then failwith $"Unresolved environment declaration: {file}: {entity.DisplayName}"
+                    if entity.IsProvided then
+                        if unknownDomains.Count>=256 then failwith "Unknown provider domain limit exceeded"
+                        // These are observed roots, not a closed provider export
+                        // set. Do not invoke members/nested types or claim that
+                        // dynamic namespace/AutoOpen exposure is absent.
+                        unknownDomains.Add(box {|reason="type-provider";assemblyIdentity={|assemblyPath=file;assemblyName=assembly.SimpleName;fullName=System.Reflection.AssemblyName.GetAssemblyName(file).FullName|};providerRoot=logicalName entity;observedNamespace=entity.Namespace |> Option.defaultValue "";coverage={|namespaceExports="unknown";autoOpenExports="unknown";nestedTypes="unknown";members="unknown"|}|})
+                    else walkKnown entity
+                and walkKnown (entity:FSharpEntity) =
                     let name=entity.DisplayName
                     // Imported FCS signatures usually flatten namespace nodes.
                     // Every namespace prefix is nevertheless an exported scope.
@@ -200,9 +209,18 @@ module MetadataEnvironment =
             | _ -> failwith $"Uncaptured or changed environment input: {input.path}"
         let referenceBindings=selected |> Array.map(fun (name,file)->{|assemblyName=name;path=file;identity=System.Reflection.AssemblyName.GetAssemblyName(file).FullName;isWorkspace=owned.Contains file|})
         MetadataContract.verify producerInputs
-        let artifact={|schemaVersion=2;factsVersion=2;metadataCertificateVersion=1;producer=producer;kind="builtin-environment";certificateScope="selected-reference-declaration-inventory";completeness="exact";inventory="all-visible-and-internal-external-declarations";typeNameInventory="all-external-type-declarations";scopeNameInventory="all-external-namespace-and-module-declarations";termNameInventory="all-external-expression-bindings";scopeNames=scopeNames;termNames=termNames;assemblyAutoOpens=assemblyAutoOpens;inputHashes=inputs;referenceBindings=referenceBindings;workspaceAssemblies=owned |> Seq.toArray;types=types;typeNames=typeNames;patterns=patterns;coreAssemblyPath=corePath;visitedEntities=visited|}
+        let partial=unknownDomains.Count>0
+        let schemaVersion=if partial then 3 else 2
+        let completeness=if partial then "partial" else "exact"
+        let typeInventory=if partial then "known-external-type-declarations" else "all-external-type-declarations"
+        let scopeInventory=if partial then "known-external-namespace-and-module-declarations" else "all-external-namespace-and-module-declarations"
+        let termInventory=if partial then "known-external-expression-bindings" else "all-external-expression-bindings"
+        let artifact=Json.node {|schemaVersion=schemaVersion;factsVersion=2;metadataCertificateVersion=1;producer=producer;kind="builtin-environment";certificateScope=(if partial then "scoped-external-declaration-inventory-v1" else "selected-reference-declaration-inventory");completeness=completeness;inventory=(if partial then "known-visible-and-internal-external-declarations" else "all-visible-and-internal-external-declarations");typeNameInventory=typeInventory;scopeNameInventory=scopeInventory;termNameInventory=termInventory;scopeNames=scopeNames;termNames=termNames;assemblyAutoOpens=assemblyAutoOpens;inputHashes=inputs;referenceBindings=referenceBindings;workspaceAssemblies=owned |> Seq.toArray;types=types;typeNames=typeNames;patterns=patterns;coreAssemblyPath=corePath;visitedEntities=visited|}
+        if partial then
+            artifact["environmentCoverageVersion"] <- Json.node 1
+            artifact["unknownDomains"] <- Json.node unknownDomains
         let outputPath=Json.str "outputPath" "" parameters
-        if outputPath="" then Json.node artifact else
+        if outputPath="" then artifact else
             let outputPath=Paths.canonical outputPath
             if File.Exists outputPath || Directory.Exists outputPath then failwith "Environment output already exists"
             Directory.CreateDirectory(Path.GetDirectoryName outputPath) |> ignore
@@ -214,7 +232,10 @@ module MetadataEnvironment =
                 stream.Dispose()
                 MetadataContext.verify context
                 File.Move(temporary,outputPath,false)
-                Json.node {|outputPath=outputPath;schemaVersion=2;factsVersion=2;metadataCertificateVersion=1;producer=producer.DeepClone();kind="builtin-environment";completeness="exact";typeNameInventory="all-external-type-declarations";scopeNameInventory="all-external-namespace-and-module-declarations";termNameInventory="all-external-expression-bindings";inputHashes=inputs;referenceBindings=referenceBindings;workspaceAssemblies=owned |> Seq.toArray;visitedEntities=visited|}
+                let summary=artifact.DeepClone()
+                for key in ["typeNames";"scopeNames";"termNames";"types";"patterns";"assemblyAutoOpens"] do summary.AsObject().Remove key |> ignore
+                summary["outputPath"] <- Json.node outputPath
+                summary
             finally
                 if File.Exists temporary then File.Delete temporary
     let export parameters = exportWithContext None parameters

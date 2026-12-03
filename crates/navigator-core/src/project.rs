@@ -14,6 +14,8 @@ pub mod environment;
 #[path = "membership.rs"]
 pub mod membership;
 pub use membership::SourceMembership;
+#[path = "context_preparation.rs"]
+pub mod preparation;
 #[path = "solution_tree.rs"]
 mod solution_tree;
 
