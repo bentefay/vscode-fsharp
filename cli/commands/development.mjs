@@ -5,6 +5,7 @@ import os from 'node:os';
 import { createReadStream } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { exec, npm, root } from '../lib/process.mjs';
+import { testNative, testSerializerExtraction } from '../lib/native-tests.mjs';
 
 export async function doctor() {
   for (const [program, args] of [['node',['--version']],['npm',['--version']],['cargo',['--version']],['rustc',['--version']],['safe-chain',['--version']]]) await exec(program,args);
@@ -45,10 +46,10 @@ export async function check() {
   await exec('python3', ['scripts/test_normalize_vsix.py']);
   await exec('python3', ['evaluation/test_engine_corpus_gate.py']);
   await exec('python3', ['extension/test/e2e/test_prepare_context.py']);
-  await exec('node', ['--test', 'scripts/restore-parser-sources.test.mjs', 'scripts/package-output.test.mjs', 'scripts/isolated-install.test.mjs', 'scripts/prepare-context.test.mjs', 'extension/test/e2e/manifest.test.cjs', 'extension/test/editorLaunch.test.cjs']);
+  await exec('node', ['--test', 'scripts/restore-parser-sources.test.mjs', 'scripts/package-output.test.mjs', 'scripts/isolated-install.test.mjs', 'scripts/prepare-context.test.mjs', 'scripts/native-tests.test.mjs', 'extension/test/e2e/manifest.test.cjs', 'extension/test/editorLaunch.test.cjs']);
   await exec('node',['node_modules/typescript/bin/tsc','-p','extension/tsconfig.json','--noEmit']);
   await exec('cargo',['fmt','--all','--','--check']);
-  await exec('cargo',['test','--workspace','--locked']);
+  await testNative();
   await npm('run','compile');
   await exec('node',['--test','extension/test/transport.test.cjs','extension/test/transportTrace.test.cjs','extension/test/virtualDocuments.test.cjs','extension/test/adapterContract.test.cjs']);
 }
@@ -235,12 +236,12 @@ export class TestCommand extends Command {
     if (this.layer === 'analysis-refusal') { await exec('cargo', ['test', '--workspace', '--locked', 'unavailable_context_analysis']); return; }
     if (this.layer === 'foreign-coverage') { await exec('cargo', ['test', '--workspace', '--locked', 'foreign_project_metadata_']); return; }
     if (this.layer === 'method-applicability') { await exec('cargo', ['test', '--workspace', '--locked', 'instance_method_']); return; }
-    if (this.layer === 'native') { await exec('cargo', ['test', '--workspace', '--locked']); return; }
+    if (this.layer === 'native') { await testNative(); return; }
     if (this.layer === 'syntax-profile') {
       if (!process.env.FSHARP_SYNTAX_PROFILE) throw new Error('FSHARP_SYNTAX_PROFILE must name a private source-path manifest.');
       await exec('cargo', ['test', '-p', 'navigator-core', '--release', '--locked', 'actual_source_syntax_profile', '--', '--ignored', '--nocapture']); return;
     }
-    if (this.layer === 'syntax-extraction') { await exec('cargo', ['test', '--workspace', '--locked', 'serializer_shape', '--', '--nocapture']); return; }
+    if (this.layer === 'syntax-extraction') { await testSerializerExtraction(); return; }
     if (this.layer === 'ordered-source') { await exec('cargo', ['test', '--workspace', '--locked', 'ordered_source_', '--', '--nocapture']); return; }
     if (this.layer === 'nominal-visibility') { await exec('cargo', ['test', '--workspace', '--locked', 'nominal_', '--', '--nocapture']); return; }
     if (this.layer === 'candidate-budget') {
