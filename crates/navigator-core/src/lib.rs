@@ -5256,6 +5256,102 @@ mod integration_tests {
     }
 
     #[test]
+    fn nominal_module_lookup_does_not_parse_later_compile_inputs() {
+        let (root, mut ws) = fixture();
+        fs::write(root.join("A.fs"), "module Library\nlet target = 1\n").unwrap();
+        fs::write(
+            root.join("Main.fs"),
+            "module Consumer\nlet result = Library.target\n",
+        )
+        .unwrap();
+        let mut compile = String::from("<Compile Include=\"A.fs\"/><Compile Include=\"Main.fs\"/>");
+        for i in 0..80 {
+            let name = format!("Later{i}.fs");
+            fs::write(
+                root.join(&name),
+                format!("module Later{i}\nlet Library = {i}\n"),
+            )
+            .unwrap();
+            compile.push_str(&format!("<Compile Include=\"{name}\"/>"));
+        }
+        fs::write(
+            root.join("Test.fsproj"),
+            format!("<Project><ItemGroup>{compile}</ItemGroup></Project>"),
+        )
+        .unwrap();
+        ws.ensure_model().unwrap();
+        for path in ws.model.files.clone() {
+            ws.index.search_name(&path, "Library", true).unwrap();
+        }
+        let answer = ws
+            .dispatch(
+                "navigation/definition",
+                &json!({"path":root.join("Main.fs"),"line":1,"character":21}),
+            )
+            .unwrap();
+        assert_eq!(answer["completeness"], "exact", "{answer}");
+        assert_eq!(
+            answer["locations"],
+            json!([{"uri":uri(root.join("A.fs").to_str().unwrap()),"range":{"start":{"line":1,"character":4},"end":{"line":1,"character":10}}}])
+        );
+        assert!(ws.index.counters.files_parsed < 5);
+        assert_eq!(ws.index.counters.helper_starts, 0);
+        drop(ws);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn nominal_lookup_does_not_parse_later_compile_inputs() {
+        let (root, mut ws) = fixture();
+        fs::write(
+            root.join("A.fs"),
+            "module Library\ntype Model = { Value: int }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Main.fs"),
+            "module Consumer\nlet useModel (model: global.Library.Model) = model\n",
+        )
+        .unwrap();
+        let mut compile = String::from("<Compile Include=\"A.fs\"/><Compile Include=\"Main.fs\"/>");
+        for i in 0..80 {
+            let name = format!("Later{i}.fs");
+            fs::write(
+                root.join(&name),
+                format!("module Later{i}\nlet Model = {i}\n"),
+            )
+            .unwrap();
+            compile.push_str(&format!("<Compile Include=\"{name}\"/>"));
+        }
+        fs::write(
+            root.join("Test.fsproj"),
+            format!("<Project><ItemGroup>{compile}</ItemGroup></Project>"),
+        )
+        .unwrap();
+        ws.ensure_model().unwrap();
+        // Raw-name indexing is ready; contextual summaries remain demand driven.
+        for path in ws.model.files.clone() {
+            ws.index.search_name(&path, "Model", true).unwrap();
+        }
+        let answer = ws
+            .dispatch(
+                "navigation/definition",
+                &json!({"path":root.join("Main.fs"),"line":1,"character":36}),
+            )
+            .unwrap();
+        assert_eq!(answer["completeness"], "exact", "{answer}");
+        assert_eq!(
+            answer["locations"],
+            json!([{"uri":uri(root.join("A.fs").to_str().unwrap()),"range":{"start":{"line":1,"character":5},"end":{"line":1,"character":10}}}])
+        );
+        assert!(
+            ws.index.counters.files_parsed < 5,
+            "Invisible files must not spend contextual parse work"
+        );
+        assert_eq!(ws.index.counters.helper_starts, 0);
+        drop(ws);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn ready_context_limit_preserves_current_source_candidates() {
         ready_context_limit_source_candidates(false);
     }

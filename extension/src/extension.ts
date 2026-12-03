@@ -601,6 +601,7 @@ class Navigator implements vscode.Disposable {
     if (definitionRequest !== undefined) this.activeDefinition = cancellation;
     let timedOut = false;
     let continuing = false;
+    let continuationResult: QueryResult | undefined;
     const deadline = definitionRequest !== undefined && mode(folder.uri) === 'indexed'
       ? setTimeout(() => { timedOut = true; cancellation.cancel(); }, 3000) : undefined;
     const entryEditor = vscode.window.activeTextEditor;
@@ -668,6 +669,7 @@ class Navigator implements vscode.Disposable {
           || epoch !== this.epoch || definitionRequest !== this.definitionRequest
           || (result.version !== undefined && result.version !== version)) return undefined;
         continuing = true;
+        continuationResult = result;
         this.status.text = '$(sync~spin) F#: indexing… (cancel)';
         this.status.tooltip = 'Looking for possible definitions for this request for up to 3 seconds. Click to cancel; Escape cancels while the editor owns the navigation operation.';
         this.status.command = 'fsharpNavigator.cancelDefinition';
@@ -750,6 +752,18 @@ class Navigator implements vscode.Disposable {
       }
       return result;
     } catch (error) {
+      // The retry deadline ends an incomplete operation, not its already
+      // received native response. Retain that response for current diagnostics
+      // while still withholding navigation. User cancellation, edits, cursor
+      // changes and restarts must never publish an intermediate response.
+      if (timedOut && continuationResult && !token.isCancellationRequested
+        && !document.isClosed && document.version === version && epoch === this.epoch
+        && definitionRequest === this.definitionRequest
+        && (!followsCaret || (vscode.window.activeTextEditor === entryEditor
+          && entryEditor.selections.length === 1 && entryEditor.selection.active.isEqual(position)))) {
+        this.lastResult = continuationResult;
+        if (traceEnabled) trace('definitionBudgetResult', { requestId: definitionRequest, completeness: continuationResult.completeness });
+      }
       if (!(error instanceof vscode.CancellationError)) this.report(error);
       return undefined;
     } finally {

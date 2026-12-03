@@ -506,8 +506,11 @@ and whole-process-tree timeout cleanup without invoking a real producer.
 For request/cancellation diagnosis, `FSHARP_E2E_TRACE=1` retains the packaged
 adapter's bounded, numeric timing events in `host.navigationTrace`. It is off
 by default and never changes the authored navigation expectation or the editor
-deadline. A discovery request cancelled by the three-second provider budget can
-finish without publishing `lastResult`; the five-second harness wait still
-fails that positive obligation. Use the trace to distinguish that outcome from
-a native request exceeding its own budget, and retain ready-state failures
-separately. Trace events contain no source text, paths or symbol names.
+deadline. When the three-second continuation budget expires, the adapter retains
+its last current incomplete native response in `lastResult` and traces
+`definitionBudgetResult`; it still returns no navigation target. A request with
+no native response can still fail the five-second fresh-result wait. User
+cancellation, edits, cursor changes and restarts discard intermediate responses.
+The exact positive obligation fails for every incomplete result, including a
+retained budget response. Keep these outcomes separate from ready-state failures.
+Trace events contain no source text, paths or symbol names.

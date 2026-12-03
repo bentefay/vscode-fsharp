@@ -72,8 +72,11 @@ pub(crate) struct ProofState {
     active: std::collections::HashSet<(String, usize, bool)>,
     memo: std::collections::HashMap<(String, usize, bool), Option<TypeIdentity>>,
     candidates: std::collections::HashMap<String, Vec<String>>,
-    modules: std::collections::HashMap<String, Vec<(String, crate::syntax::ModuleScope, bool)>>,
-    nominal: std::collections::HashMap<String, Vec<String>>,
+    modules: std::collections::HashMap<
+        (String, String),
+        Vec<(String, crate::syntax::ModuleScope, bool)>,
+    >,
+    nominal: std::collections::HashMap<(String, String), Vec<String>>,
     attributes: std::collections::HashMap<(String, usize), AttributeEffect>,
     pairs: std::collections::HashMap<(String, usize, String), Option<Symbol>>,
     retained_bytes: usize,
@@ -444,13 +447,19 @@ impl Workspace {
         }
         Ok(paths)
     }
-    fn type_candidate_paths(&mut self, name: &str) -> Result<Vec<String>> {
-        if let Some(paths) = self.type_proofs.nominal.get(name) {
+    fn type_candidate_paths(&mut self, origin: &str, name: &str) -> Result<Vec<String>> {
+        let key = (origin.to_owned(), name.to_owned());
+        if let Some(paths) = self.type_proofs.nominal.get(&key) {
             return Ok(paths.clone());
         }
+        // Compiler order applies before materializing summaries. Later files
+        // cannot affect this lookup, even when their raw postings share a name.
+        // Keep the origin in the memo key: a proof may follow an annotation in
+        // another file with a different visible prefix during the same request.
+        let visible = self.visible_files(origin);
         let mut found = Vec::new();
         for path in self.nominal_candidate_paths(name)? {
-            if !self.query_domain.contains(&path) {
+            if !self.query_domain.contains(&path) || !visible.contains(&path) {
                 continue;
             }
             self.cancellation.check()?;
@@ -468,23 +477,26 @@ impl Workspace {
                 found.push(path);
             }
         }
-        let bytes = found.iter().map(|p| p.len() + 32).sum::<usize>() + name.len();
+        let bytes = found.iter().map(|p| p.len() + 32).sum::<usize>() + name.len() + origin.len();
         if self.type_proofs.retained_bytes + bytes <= 4 * 1024 * 1024 {
             self.type_proofs.retained_bytes += bytes;
-            self.type_proofs.nominal.insert(name.into(), found.clone());
+            self.type_proofs.nominal.insert(key, found.clone());
         }
         Ok(found)
     }
     fn module_facts(
         &mut self,
+        origin: &str,
         name: &str,
     ) -> Result<Vec<(String, crate::syntax::ModuleScope, bool)>> {
-        if let Some(facts) = self.type_proofs.modules.get(name) {
+        let key = (origin.to_owned(), name.to_owned());
+        if let Some(facts) = self.type_proofs.modules.get(&key) {
             return Ok(facts.clone());
         }
+        let visible = self.visible_files(origin);
         let mut facts = Vec::new();
         for path in self.nominal_candidate_paths(name)? {
-            if !self.query_domain.contains(&path) {
+            if !self.query_domain.contains(&path) || !visible.contains(&path) {
                 continue;
             }
             if self.ambiguous_instance(&path) {
@@ -528,10 +540,11 @@ impl Workspace {
             .iter()
             .map(|(p, m, _)| p.len() + m.name.len() + 64)
             .sum::<usize>()
-            + name.len();
+            + name.len()
+            + origin.len();
         if self.type_proofs.retained_bytes + bytes <= 4 * 1024 * 1024 {
             self.type_proofs.retained_bytes += bytes;
-            self.type_proofs.modules.insert(name.into(), facts.clone());
+            self.type_proofs.modules.insert(key, facts.clone());
         }
         Ok(facts)
     }
@@ -1460,7 +1473,7 @@ impl Workspace {
         let visible = self.visible_files(path);
         let offset = parsed.tokens[token].start;
         let mut found = Vec::new();
-        for candidate in self.type_candidate_paths(simple)? {
+        for candidate in self.type_candidate_paths(path, simple)? {
             if !visible.contains(&candidate) {
                 continue;
             }
@@ -2705,7 +2718,7 @@ impl Workspace {
         }
         let simple = name.rsplit('.').next().unwrap_or(name);
         let visible = self.visible_files(path);
-        for candidate in self.type_candidate_paths(simple)? {
+        for candidate in self.type_candidate_paths(path, simple)? {
             if !visible.contains(&candidate) {
                 continue;
             }
@@ -3017,7 +3030,7 @@ impl Workspace {
             // A type can itself supply a static value at the next component.
             // The source module proof does not model that competition.
             if self
-                .type_candidate_paths(root)?
+                .type_candidate_paths(path, root)?
                 .iter()
                 .any(|p| visible.contains(p))
                 || self
@@ -3252,7 +3265,7 @@ impl Workspace {
                 }
             }
             let mut saw_source_scope = false;
-            for (file, module, valid) in self.module_facts(part)? {
+            for (file, module, valid) in self.module_facts(path, part)? {
                 if !visible.contains(&file) {
                     continue;
                 }
@@ -4631,7 +4644,7 @@ impl Workspace {
             }
         }
         let visible = self.visible_files(path);
-        for candidate in self.type_candidate_paths(name)? {
+        for candidate in self.type_candidate_paths(path, name)? {
             if !visible.contains(&candidate)
                 || candidate != path && project::has_signature(&candidate, &visible)
             {
@@ -5147,7 +5160,7 @@ impl Workspace {
         }
         let simple = name.rsplit('.').next().unwrap_or(name);
         let visible = self.visible_files(path);
-        let facts = self.module_facts(simple)?;
+        let facts = self.module_facts(path, simple)?;
         let mut result = Vec::new();
         for choice in Self::module_choices(parsed, token, name, false) {
             let mut exists = false;
@@ -5189,7 +5202,7 @@ impl Workspace {
         let simple = name.rsplit('.').next().unwrap_or(name);
         let visible = self.visible_files(path);
         let mut found = Vec::new();
-        for candidate in self.type_candidate_paths(simple)? {
+        for candidate in self.type_candidate_paths(path, simple)? {
             self.cancellation.check()?;
             if !visible.contains(&candidate) {
                 continue;

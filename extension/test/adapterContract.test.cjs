@@ -511,6 +511,7 @@ for (const change of ['token', 'status-command', 'edit', 'caret-away-back', 'act
     await settle(150);
     assert.equal(editor.output.join('').match(/NAVIGATION_\d+/g)?.length || 0, before);
     assert.equal(editor.api.candidates.getChildren().length, 0);
+    assert.equal(editor.api.lastResult, undefined, 'Cancelled continuation publishes no intermediate response');
   });
 }
 
@@ -640,6 +641,26 @@ test('repeated indexing requests stay quiet and retain cancellation and timeout 
     await editor.executeCommand('fsharpNavigator.cancelDefinition');assert.equal(await pending,undefined);quiet(editor);
     assert.equal(editor.status.text,'F#: navigation cancelled');assert.equal(editor.status.command.command,'fsharpNavigator.navigationStatus');
   }
+});
+
+test('definition continuation deadline retains its current incomplete native response',async t=>{
+  const editor=await setup(t,'pending-forever'),doc=await editor.open('Main.fs'),position=editor.position(doc,2,'value');
+  editor.focus(doc,position);
+  const started=performance.now();
+  assert.equal(await editor.providers.definition.provideDefinition(doc,position,editor.uncancelled),undefined);
+  assert.ok(performance.now()-started<5000,'Continuation remains bounded');
+  assert.equal(editor.api.lastResult?.completeness,'unavailable');
+  assert.deepEqual(editor.api.lastResult.locations,[]);
+  assert.equal(editor.api.lastResult.version,doc.version);
+  assert.equal(editor.api.lastResult.indexing.phase,'indexing');
+  assert.equal(editor.status.text,'F#: indexing budget reached');
+  quiet(editor);
+  const previous=editor.api.lastResult;
+  const pending=editor.providers.definition.provideDefinition(doc,position,editor.uncancelled);
+  await until(()=>editor.status.command==='fsharpNavigator.cancelDefinition');
+  await editor.executeCommand('fsharpNavigator.cancelDefinition');
+  assert.equal(await pending,undefined);
+  assert.equal(editor.api.lastResult,previous,'Explicit cancellation must not publish an intermediate result');
 });
 
 test('real engine failures retain an actionable error and diagnostic output without duplicate toasts',async t=>{

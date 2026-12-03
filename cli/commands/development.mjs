@@ -94,6 +94,7 @@ export class TestCommand extends Command {
   layer=Option.String();
   async execute(){
     if(this.layer==='prepared-editor-harness') { await exec('python3', ['extension/test/e2e/test_prepare_context.py']); return; }
+    if(this.layer==='adapter-contract') { await npm('run','compile'); await exec('node',['--test','extension/test/adapterContract.test.cjs']); return; }
     if(this.layer==='installer') { await exec('node',['--test','scripts/isolated-install.test.mjs']); return; }
     if(this.layer==='preparation') { await exec('node',['--test','scripts/prepare-context.test.mjs']); return; }
     if(this.layer==='nix-profile') {
@@ -235,6 +236,7 @@ export class TestCommand extends Command {
     if (this.layer === 'foreign-coverage') { await exec('cargo', ['test', '--workspace', '--locked', 'foreign_project_metadata_']); return; }
     if (this.layer === 'method-applicability') { await exec('cargo', ['test', '--workspace', '--locked', 'instance_method_']); return; }
     if (this.layer === 'native') { await exec('cargo', ['test', '--workspace', '--locked']); return; }
+    if (this.layer === 'nominal-visibility') { await exec('cargo', ['test', '--workspace', '--locked', 'nominal_', '--', '--nocapture']); return; }
     if (this.layer === 'candidate-budget') {
       for (let attempt = 0; attempt < 10; attempt++) await exec('cargo', ['test', '--workspace', '--locked', 'ready_context_limit_', '--', '--nocapture']);
       return;
