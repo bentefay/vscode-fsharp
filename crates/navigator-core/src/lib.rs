@@ -357,15 +357,9 @@ impl Workspace {
         }
         self.query_domain.clear();
         if let Some(path) = &self.active_project {
-            let mut todo = vec![path.clone()];
-            let mut seen = HashSet::new();
-            while let Some(p) = todo.pop() {
-                if !seen.insert(p.clone()) {
-                    continue;
-                }
-                if let Some(project) = self.model.projects.iter().find(|v| v.path == p) {
+            if let Some(projects) = self.model.source_project_closure(path) {
+                for project in projects {
                     self.query_domain.extend(project.files.iter().cloned());
-                    todo.extend(project.references.iter().cloned());
                 }
             }
         } else {
@@ -398,16 +392,11 @@ impl Workspace {
             return vec![path.into()];
         };
         let mut files = Vec::new();
-        let mut seen = HashSet::new();
-        let mut todo = project.references.clone();
-        while let Some(reference) = todo.pop() {
-            if !seen.insert(reference.clone()) {
-                continue;
-            }
-            if let Some(p) = self.model.projects.iter().find(|p| p.path == reference) {
-                files.extend(p.files.iter().cloned());
-                todo.extend(p.references.iter().cloned());
-            }
+        let Some(closure) = self.model.source_project_closure(&project.path) else {
+            return vec![];
+        };
+        for owner in closure.iter().filter(|p| p.path != project.path) {
+            files.extend(owner.files.iter().cloned());
         }
         for f in &project.files {
             files.push(f.clone());

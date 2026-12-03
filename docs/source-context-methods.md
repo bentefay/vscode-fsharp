@@ -1,6 +1,7 @@
 # Source project ownership and instance calls
 
-Source-owner selection and context completeness use the same F# project graph.
+Source-owner selection, visible files, query domains and context completeness
+use the same compiler-reference closure of the F# project graph.
 The explicit evaluator follows `.fsproj` references and retains other project
 references as assembly metadata inputs. An unrepresented metadata project must
 not terminate a search for a represented F# source owner. Missing F# projects,
@@ -18,6 +19,20 @@ and uncovered selected images do not certify absence of foreign exports.
 An inventory row marked source-owned cannot cover an external reference even
 when its separate workspace exclusion list omits that row. This coverage guard
 is independent of traversal through foreign edges to represented source owners.
+An evaluation/build dependency alone cannot expose source declarations. Each
+traversed version 1 edge must name selected compiler reference paths, and a
+represented owner's paths must match its evaluated outputs. This does not
+require those source-owned DLLs to exist. Evaluated `referenceOutputAssembly`
+false with no selected images excludes a build-only edge; true needs selected
+image provenance. Missing, null or inconsistent relevance remains unknown,
+including an empty row with true relevance. This does not claim that external
+navigation through the remaining imports is implemented. Raw project-reference
+attributes or child metadata make raw discovery inexact because this preview
+does not evaluate their compiler-visibility effects.
+Legacy evaluated project edges also remain unknown: they cannot bypass the
+compiler-edge requirement merely by omitting the ownership version. The linked
+source fixture records both owners' selected outputs and preserves ambiguity
+when both compiler-relevant instances are reachable.
 
 The indexed method path distinguishes a bound receiver value from a static type
 qualifier. A bound value cannot fall through to a same-spelled type. Instance

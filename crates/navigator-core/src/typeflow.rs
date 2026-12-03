@@ -5647,6 +5647,7 @@ mod tests {
                 .map(|p| format!("-r:{p}"))
                 .collect();
             caller.project_reference_bindings = vec![project::ProjectReferenceBinding {
+                reference_output_assembly: Some(true),
                 project_path: foreign_project.to_string_lossy().into_owned(),
                 assembly_paths: vec![foreign.to_string_lossy().into_owned()],
             }];
@@ -5743,6 +5744,147 @@ mod tests {
     }
 
     #[test]
+    fn document_metadata_project_edges_raw_build_metadata_cannot_expose_owner() {
+        for reference in [
+            "<ProjectReference Include=\"Owner.fsproj\" ReferenceOutputAssembly=\"false\"/>",
+            "<ProjectReference Include=\"Owner.fsproj\"><ReferenceOutputAssembly>false</ReferenceOutputAssembly></ProjectReference>",
+            "<ProjectReference Include=\"Owner.fsproj\" ReferenceOutputAssembly=\"$(IncludeOwner)\"/>",
+        ] {
+            let (path, mut ws) = workspace("module Consumer\nlet read (value:global.Imported.Tag) = value\n");
+            let owner = path.join("Owner.fs");
+            fs::write(&owner, "module Imported\ntype Tag = Tag of int\n").unwrap();
+            fs::write(path.join("Owner.fsproj"), "<Project><ItemGroup><Compile Include=\"Owner.fs\"/></ItemGroup></Project>").unwrap();
+            fs::write(path.join("Main.fsproj"), format!("<Project><ItemGroup>{reference}<Compile Include=\"Main.fs\"/></ItemGroup></Project>")).unwrap();
+            ws.dispatch("workspace/index", &json!({})).unwrap();
+            let answer = query(&mut ws, &path, "navigation/definition", 1, 33);
+            let forbidden = json!([{"uri":project::uri(owner.to_str().unwrap()),"range":{"start":{"line":1,"character":5},"end":{"line":1,"character":8}}}]);
+            assert!(!(answer["completeness"] == "exact" && answer["locations"] == forbidden), "Unevaluated project-reference metadata cannot establish source visibility: {reference}: {answer}");
+            drop(ws);
+            fs::remove_dir_all(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn document_metadata_project_edges_build_only_owner_is_not_visible() {
+        let (path, mut ws) =
+            workspace("module Consumer\nlet read (value:global.Imported.Tag) = value\n");
+        let owner = path.join("Owner.fs");
+        fs::write(&owner, "module Imported\ntype Tag = Tag of int\n").unwrap();
+        fs::write(
+            path.join("Owner.fsproj"),
+            "<Project><ItemGroup><Compile Include=\"Owner.fs\"/></ItemGroup></Project>",
+        )
+        .unwrap();
+        fs::write(path.join("Main.fsproj"), "<Project><ItemGroup><ProjectReference Include=\"Owner.fsproj\" ReferenceOutputAssembly=\"false\"/><Compile Include=\"Main.fs\"/></ItemGroup></Project>").unwrap();
+        certify_type_names(
+            &path,
+            &mut ws,
+            json!({"Tag":[{"sourceFullName":"Imported.Tag","genericArity":0,"identity":{"fullName":"Imported.Tag","assemblyPath":path.join("Certificate.dll"),"assemblyName":"Certificate"},"isNominal":true}]}),
+        );
+        ws.model.assembly_ownership_version = Some(1);
+        ws.model.exact = true;
+        for project in &mut ws.model.projects {
+            project.exact = true;
+            project.source_assembly_paths = vec![std::path::Path::new(&project.path)
+                .with_extension("dll")
+                .to_string_lossy()
+                .into_owned()];
+            project.assembly_references = project
+                .reference_bindings
+                .iter()
+                .map(|b| b["path"].as_str().unwrap().to_owned())
+                .collect();
+            project.compiler_args = project
+                .assembly_references
+                .iter()
+                .map(|p| format!("-r:{p}"))
+                .collect();
+            if project.path.ends_with("/Main.fsproj") {
+                project.project_reference_bindings = vec![project::ProjectReferenceBinding {
+                    reference_output_assembly: Some(true),
+                    project_path: path.join("Owner.fsproj").to_string_lossy().into_owned(),
+                    assembly_paths: vec![],
+                }];
+            }
+        }
+        let forbidden = json!([{"uri":project::uri(owner.to_str().unwrap()),"range":{"start":{"line":1,"character":5},"end":{"line":1,"character":8}}}]);
+        let environment = ws.builtin_path.clone();
+        let base = ws.model.clone();
+        let caller_path = path.join("Main.fsproj").to_string_lossy().into_owned();
+        for provenance in [
+            "unknown",
+            "selected-empty",
+            "excluded",
+            "omitted",
+            "excluded-with-image",
+            "legacy",
+        ] {
+            ws.model = base.clone();
+            let caller = ws
+                .model
+                .projects
+                .iter_mut()
+                .find(|p| p.path == caller_path)
+                .unwrap();
+            match provenance {
+                "unknown" => caller.project_reference_bindings[0].reference_output_assembly = None,
+                "excluded" => {
+                    caller.project_reference_bindings[0].reference_output_assembly = Some(false)
+                }
+                "omitted" => caller.project_reference_bindings.clear(),
+                "excluded-with-image" => {
+                    caller.project_reference_bindings[0].reference_output_assembly = Some(false);
+                    caller.project_reference_bindings[0]
+                        .assembly_paths
+                        .push(path.join("Owner.dll").to_string_lossy().into_owned());
+                }
+                _ => {}
+            }
+            if provenance == "legacy" {
+                ws.model.assembly_ownership_version = None;
+            }
+            if provenance == "excluded" {
+                assert_eq!(
+                    ws.model.source_project_closure(&caller_path).unwrap().len(),
+                    1
+                );
+                assert!(ws.model.assembly_ownership_complete());
+                assert!(ws
+                    .model
+                    .source_instance_project(owner.to_str().unwrap(), Some(&caller_path))
+                    .is_none());
+            } else if provenance != "legacy" {
+                assert!(ws.model.source_project_closure(&caller_path).is_none());
+            }
+            ws.refresh_context().unwrap();
+            ws.refresh_snapshot().unwrap();
+            for state in ["clean", "dirty", "restart"] {
+                let line = if state == "dirty" {
+                    ws.dispatch("document/open", &json!({"path":path.join("Main.fs"),"text":"// current\nmodule Consumer\nlet read (value:global.Imported.Tag) = value\n","version":2})).unwrap();
+                    2
+                } else {
+                    1
+                };
+                if state == "restart" {
+                    let model = ws.model.clone();
+                    drop(ws);
+                    ws = Workspace::open(&json!({"root":path})).unwrap();
+                    ws.ensure_model().unwrap();
+                    ws.model = model;
+                    ws.builtin_path = environment.clone();
+                }
+                let answer = query(&mut ws, &path, "navigation/definition", line, 33);
+                assert!(!(answer["completeness"] == "exact" && answer["locations"] == forbidden), "Build-only Owner.fs is not in the compiler reference domain ({provenance}/{state}): {answer}");
+                if state == "dirty" {
+                    assert!(ws.dispatch("navigation/definition", &json!({"path":path.join("Main.fs"),"line":line,"character":33,"documentVersion":1})).is_err());
+                }
+            }
+        }
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
     fn document_metadata_project_edges_preserve_selected_source_owner() {
         for reverse in [false, true] {
             let (path, mut ws) =
@@ -5783,13 +5925,33 @@ mod tests {
                     .map(|p| format!("-r:{p}"))
                     .collect();
                 if project.path.ends_with("/Main.fsproj") {
-                    project.project_reference_bindings = vec![project::ProjectReferenceBinding {
-                        project_path: path.join("Metadata.csproj").to_string_lossy().into_owned(),
-                        assembly_paths: vec![path
-                            .join("Certificate.dll")
-                            .to_string_lossy()
-                            .into_owned()],
-                    }];
+                    let owner_image = path.join("Owner.dll").to_string_lossy().into_owned();
+                    project.assembly_references.push(owner_image.clone());
+                    project.compiler_args.push(format!("-r:{owner_image}"));
+                    project
+                        .reference_bindings
+                        .push(json!({"path":owner_image,"isWorkspace":true}));
+                    project
+                        .workspace_assembly_references
+                        .push(owner_image.clone());
+                    project.project_reference_bindings = vec![
+                        project::ProjectReferenceBinding {
+                            reference_output_assembly: Some(true),
+                            project_path: path
+                                .join("Metadata.csproj")
+                                .to_string_lossy()
+                                .into_owned(),
+                            assembly_paths: vec![path
+                                .join("Certificate.dll")
+                                .to_string_lossy()
+                                .into_owned()],
+                        },
+                        project::ProjectReferenceBinding {
+                            reference_output_assembly: Some(true),
+                            project_path: path.join("Owner.fsproj").to_string_lossy().into_owned(),
+                            assembly_paths: vec![owner_image],
+                        },
+                    ];
                 }
             }
             let answer = query(&mut ws, &path, "navigation/definition", 1, 33);
@@ -5837,8 +5999,45 @@ mod tests {
                 .collect::<String>();
             fs::write(path.join("Main.fsproj"), format!("<Project><ItemGroup>{references}<Compile Include=\"Main.fs\"/></ItemGroup></Project>")).unwrap();
             certify_type_names(&path, &mut ws, json!({}));
+            ws.model.assembly_ownership_version = Some(1);
             for project in &mut ws.model.projects {
                 project.compiler_args = vec!["--target:library".into()];
+                project.source_assembly_paths = vec![std::path::Path::new(&project.path)
+                    .with_extension("dll")
+                    .to_string_lossy()
+                    .into_owned()];
+                for reference in &project.references {
+                    let image = std::path::Path::new(reference)
+                        .with_extension("dll")
+                        .to_string_lossy()
+                        .into_owned();
+                    assert!(
+                        !std::path::Path::new(&image).exists(),
+                        "Selected source ownership needs no build output"
+                    );
+                    project
+                        .reference_bindings
+                        .push(json!({"path":image,"isWorkspace":true}));
+                    project.workspace_assembly_references.push(image.clone());
+                    project
+                        .project_reference_bindings
+                        .push(project::ProjectReferenceBinding {
+                            project_path: reference.clone(),
+                            assembly_paths: vec![image],
+                            reference_output_assembly: Some(true),
+                        });
+                }
+                project.assembly_references = project
+                    .reference_bindings
+                    .iter()
+                    .map(|b| b["path"].as_str().unwrap().to_owned())
+                    .collect();
+                project.compiler_args.extend(
+                    project
+                        .assembly_references
+                        .iter()
+                        .map(|p| format!("-r:{p}")),
+                );
                 if project.path.ends_with("/A.fsproj") {
                     project.compiler_args.push("--define:FIRST".into());
                 }

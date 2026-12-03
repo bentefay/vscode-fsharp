@@ -261,6 +261,11 @@ impl Model {
                 else {
                     return false;
                 };
+                if binding.reference_output_assembly == Some(false)
+                    && binding.assembly_paths.is_empty()
+                {
+                    continue;
+                }
                 if binding.assembly_paths.is_empty()
                     || binding.assembly_paths.iter().any(|p| {
                         !project
@@ -297,7 +302,60 @@ impl Model {
             if matches.next().is_some() {
                 return None;
             }
-            pending.extend(project.references.iter().cloned());
+            if self.assembly_ownership_version == Some(1) {
+                let mut rows = HashSet::new();
+                for edge in &project.project_reference_bindings {
+                    if !rows.insert(&edge.project_path)
+                        || !project.references.contains(&edge.project_path)
+                    {
+                        return None;
+                    }
+                }
+                for reference in &project.references {
+                    let edge = project
+                        .project_reference_bindings
+                        .iter()
+                        .find(|edge| &edge.project_path == reference)?;
+                    // Build-only dependencies do not enter the compiler's
+                    // source domain. An empty unknown row is not exclusion.
+                    match edge.reference_output_assembly {
+                        Some(false) if edge.assembly_paths.is_empty() => continue,
+                        Some(true) if !edge.assembly_paths.is_empty() => {}
+                        _ => return None,
+                    }
+                    let owner = self.projects.iter().find(|p| &p.path == reference);
+                    for image in &edge.assembly_paths {
+                        if !project.assembly_references.contains(image)
+                            || !project.compiler_args.iter().any(|a| {
+                                a.strip_prefix("-r:")
+                                    .or_else(|| a.strip_prefix("--reference:"))
+                                    .is_some_and(|p| {
+                                        let directory = std::path::Path::new(&project.path)
+                                            .parent()
+                                            .unwrap_or_else(|| std::path::Path::new(""));
+                                        crate::project::normalize(
+                                            directory.join(p.trim_matches('"')),
+                                        ) == *image
+                                    })
+                            })
+                            || owner.is_some_and(|p| !p.source_assembly_paths.contains(image))
+                        {
+                            return None;
+                        }
+                    }
+                    pending.push(reference.clone());
+                }
+            } else {
+                if project.evaluation == "design-time-fsc-arguments"
+                    && !project.references.is_empty()
+                {
+                    // Legacy evaluated models do not distinguish build edges
+                    // from compiler references. Raw preview exactness is a
+                    // separate, deliberately smaller project contract.
+                    return None;
+                }
+                pending.extend(project.references.iter().cloned());
+            }
             result.push(project);
         }
         Some(result)
@@ -370,7 +428,7 @@ mod assembly_ownership_tests {
     fn foreign_project_metadata_source_exclusions_require_unique_reachable_outputs() {
         let model: Model = serde_json::from_value(json!({"root":"/","files":[],"exact":true,"diagnostics":[],"assemblyOwnershipVersion":1,
             "projects":[
-                {"path":"/Caller.fsproj","name":"Caller","files":[],"references":["/Owner.fsproj"],"sourceAssemblyPaths":["/Caller.dll"],"assemblyReferences":["/Owner.dll"],"workspaceAssemblyReferences":["/Owner.dll"],"compilerArgs":["-r:/Owner.dll"],"referenceBindings":[{"path":"/Owner.dll","isWorkspace":true}]},
+                {"path":"/Caller.fsproj","name":"Caller","files":[],"references":["/Owner.fsproj"],"projectReferenceBindings":[{"projectPath":"/Owner.fsproj","assemblyPaths":["/Owner.dll"],"referenceOutputAssembly":true}],"sourceAssemblyPaths":["/Caller.dll"],"assemblyReferences":["/Owner.dll"],"workspaceAssemblyReferences":["/Owner.dll"],"compilerArgs":["-r:/Owner.dll"],"referenceBindings":[{"path":"/Owner.dll","isWorkspace":true}]},
                 {"path":"/Owner.fsproj","name":"Owner","files":[],"sourceAssemblyPaths":["/Owner.dll"]}
             ]})).unwrap();
         assert!(model.assembly_ownership_complete());
@@ -406,6 +464,7 @@ mod assembly_ownership_tests {
                     changed.projects.push(another);
                     changed.projects[0].project_reference_bindings =
                         vec![crate::project::ProjectReferenceBinding {
+                            reference_output_assembly: Some(true),
                             project_path: "/Another.fsproj".into(),
                             assembly_paths: vec!["/Owner.dll".into()],
                         }];
@@ -413,6 +472,7 @@ mod assembly_ownership_tests {
                 "duplicate-edge-image" => {
                     changed.projects[0].project_reference_bindings =
                         vec![crate::project::ProjectReferenceBinding {
+                            reference_output_assembly: Some(true),
                             project_path: "/Owner.fsproj".into(),
                             assembly_paths: vec!["/Owner.dll".into(), "/Owner.dll".into()],
                         }]

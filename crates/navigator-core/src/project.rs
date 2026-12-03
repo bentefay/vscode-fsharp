@@ -65,6 +65,8 @@ pub struct Project {
 pub struct ProjectReferenceBinding {
     pub project_path: String,
     pub assembly_paths: Vec<String>,
+    #[serde(default)]
+    pub reference_output_assembly: Option<bool>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Model {
@@ -529,6 +531,12 @@ fn parse_project(path: &Path) -> Result<(Project, bool, Vec<String>)> {
                     continue;
                 }
                 exact &= supported_element;
+                // Raw discovery cannot evaluate project-reference metadata.
+                // It may change compiler visibility independently of the build
+                // dependency (ReferenceOutputAssembly, aliases, conditions).
+                if ancestors.iter().any(|entry| entry.0 == "ProjectReference") {
+                    exact = false;
+                }
                 if matches!(name.as_str(), "Compile" | "ProjectReference") {
                     exact &= ancestors.len() == 2
                         && ancestors[0].0 == "Project"
@@ -555,6 +563,9 @@ fn parse_project(path: &Path) -> Result<(Project, bool, Vec<String>)> {
                         .normalized_value(quick_xml::XmlVersion::Implicit1_0)?
                         .into_owned();
                     if key == "Condition" || name == "Import" {
+                        exact = false;
+                    }
+                    if name == "ProjectReference" && !matches!(key, "Include" | "xmlns") {
                         exact = false;
                     }
                     if name == "Compile" && key == "Include" {
@@ -958,8 +969,12 @@ impl Model {
             return vec![path.into()];
         };
         let mut result = Vec::new();
-        let mut seen = HashSet::new();
-        self.add_references(project, &mut seen, &mut result);
+        let Some(closure) = self.source_project_closure(&project.path) else {
+            return result;
+        };
+        for owner in closure.iter().filter(|p| p.path != project.path) {
+            result.extend(owner.files.iter().cloned());
+        }
         for f in &project.files {
             result.push(f.clone());
             if f == path {
@@ -967,16 +982,6 @@ impl Model {
             }
         }
         result
-    }
-    fn add_references(&self, p: &Project, seen: &mut HashSet<String>, out: &mut Vec<String>) {
-        for r in &p.references {
-            if seen.insert(r.clone()) {
-                if let Some(other) = self.projects.iter().find(|x| &x.path == r) {
-                    self.add_references(other, seen, out);
-                    out.extend(other.files.clone())
-                }
-            }
-        }
     }
     pub fn ambiguous_instance(&self, path: &str) -> bool {
         self.projects
@@ -1060,8 +1065,7 @@ mod membership_model_tests {
         let project = &mut value["projects"][0];
         project["references"] = json!([foreign_project]);
         project["sourceAssemblyPaths"] = json!([root.join("P.dll")]);
-        project["projectReferenceBindings"] =
-            json!([{"projectPath":foreign_project,"assemblyPaths":[foreign]}]);
+        project["projectReferenceBindings"] = json!([{"projectPath":foreign_project,"assemblyPaths":[foreign],"referenceOutputAssembly":true}]);
         project["assemblyReferences"] = json!([foreign]);
         project["compilerArgs"] = json!([format!("-r:{}", foreign.display())]);
         project["referenceBindings"] =
