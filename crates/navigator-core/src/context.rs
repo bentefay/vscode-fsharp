@@ -285,6 +285,12 @@ impl Model {
     /// widen a caller's lexical domain. Transitive owners are visible only
     /// when the caller's own effective compiler references select their image.
     pub(crate) fn source_project_closure(&self, root: &str) -> Option<Vec<&Project>> {
+        if self.origin == project::ModelOrigin::Unknown
+            || self.assembly_ownership_version.is_some()
+                && self.origin != project::ModelOrigin::Evaluated
+        {
+            return None;
+        }
         let owners = self.source_dependency_graph(root)?;
         if self.assembly_ownership_version != Some(1) {
             return Some(owners);
@@ -378,15 +384,12 @@ impl Model {
                     pending.push(reference.clone());
                 }
             } else {
-                if project.evaluation == "design-time-fsc-arguments"
-                    && !project.references.is_empty()
-                {
-                    // Legacy evaluated models do not distinguish build edges
-                    // from compiler references. Raw preview exactness is a
-                    // separate, deliberately smaller project contract.
+                if !project.references.is_empty() {
+                    // Neither legacy evaluated artifacts nor raw XML certify
+                    // compiler reference visibility. Raw project shape cannot
+                    // observe arbitrary ambient/imported build properties.
                     return None;
                 }
-                pending.extend(project.references.iter().cloned());
             }
             result.push(project);
         }
@@ -458,11 +461,12 @@ mod assembly_ownership_tests {
 
     #[test]
     fn foreign_project_metadata_source_exclusions_require_unique_reachable_outputs() {
-        let model: Model = serde_json::from_value(json!({"root":"/","files":[],"exact":true,"diagnostics":[],"assemblyOwnershipVersion":1,
+        let mut model: Model = serde_json::from_value(json!({"root":"/","files":[],"exact":true,"diagnostics":[],"assemblyOwnershipVersion":1,
             "projects":[
                 {"path":"/Caller.fsproj","name":"Caller","files":[],"references":["/Owner.fsproj"],"projectReferenceBindings":[{"projectPath":"/Owner.fsproj","assemblyPaths":["/Owner.dll"],"referenceOutputAssembly":true}],"sourceAssemblyPaths":["/Caller.dll"],"assemblyReferences":["/Owner.dll"],"workspaceAssemblyReferences":["/Owner.dll"],"compilerArgs":["-r:/Owner.dll"],"referenceBindings":[{"path":"/Owner.dll","isWorkspace":true}]},
                 {"path":"/Owner.fsproj","name":"Owner","files":[],"sourceAssemblyPaths":["/Owner.dll"]}
             ]})).unwrap();
+        model.origin = project::ModelOrigin::Evaluated;
         assert!(model.assembly_ownership_complete());
         assert!(model.represented_source_assembly(&model.projects[0], "/Owner.dll"));
         for fault in [
@@ -1056,6 +1060,7 @@ mod tests {
             exact: true,
         };
         let mut model = Model {
+            origin: project::ModelOrigin::RawDiscovery,
             assembly_ownership_version: None,
             validation_metrics: Default::default(),
             root: "/".into(),

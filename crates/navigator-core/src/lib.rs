@@ -214,6 +214,7 @@ impl Workspace {
         );
         let mode = Mode::parse(p.get("mode").and_then(Value::as_str).unwrap_or("indexed"))?;
         let model = Model {
+            origin: project::ModelOrigin::Unknown,
             assembly_ownership_version: None,
             validation_metrics: Default::default(),
             root: root.clone(),
@@ -876,9 +877,16 @@ impl Workspace {
         Ok(())
     }
     fn refresh_context(&mut self) -> Result<()> {
-        self.model_hash = blake3::hash(serde_json::to_string(&self.model)?.as_bytes())
-            .to_hex()
-            .to_string();
+        self.model_hash = blake3::hash(
+            format!(
+                "{:?}:{}",
+                self.model.origin,
+                serde_json::to_string(&self.model)?
+            )
+            .as_bytes(),
+        )
+        .to_hex()
+        .to_string();
         self.context_hash = blake3::hash(
             format!(
                 "{}:{}:{}",

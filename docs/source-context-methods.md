@@ -33,6 +33,14 @@ Legacy evaluated project edges also remain unknown: they cannot bypass the
 compiler-edge requirement merely by omitting the ownership version. The linked
 source fixture records both owners' selected outputs and preserves ambiguity
 when both compiler-relevant instances are reachable.
+Raw discovery and evaluated loading set a typed, non-deserializable model
+origin, which also participates in proof-cache identity. Artifact strings cannot
+select the raw route. Raw XML cannot certify cross-project compiler visibility
+under unobserved ambient/imported build inputs, even when its explicit source
+list is known; cross-project exact lookup requires evaluated version 1 evidence.
+Current-document lexical definitions and closed local reference sets remain
+available. Public parameter references with an unknown signature domain remain
+labelled incomplete, even when their document occurrences are known.
 Dependency reachability establishes output ownership, not lexical visibility.
 The caller's own effective compiler reference vector filters that graph: if A
 selects B and B selects C, C is visible to A only when A also selects C's image.

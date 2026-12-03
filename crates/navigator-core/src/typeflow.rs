@@ -5519,6 +5519,26 @@ mod tests {
         fs::remove_dir_all(path).unwrap();
     }
     #[test]
+    fn foreign_project_metadata_model_origin_is_loading_evidence_and_cache_identity() {
+        let (path, mut ws) = workspace("module Main\nlet value = 1\n");
+        ws.ensure_model().unwrap();
+        assert_eq!(ws.model.origin, project::ModelOrigin::RawDiscovery);
+        let raw_hash = ws.model_hash.clone();
+        let mut payload = serde_json::to_value(&ws.model).unwrap();
+        payload["origin"] = json!("RawDiscovery");
+        let decoded: project::Model = serde_json::from_value(payload).unwrap();
+        assert_eq!(decoded.origin, project::ModelOrigin::Unknown);
+        assert!(decoded
+            .source_project_closure(&decoded.projects[0].path)
+            .is_none());
+        ws.model.origin = project::ModelOrigin::Evaluated;
+        ws.refresh_context().unwrap();
+        assert_ne!(ws.model_hash, raw_hash, "Proof caches must bind loader-established origin even for identical serialized project fields");
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
     fn foreign_project_metadata_scoped_child_cannot_authorize_an_unbound_workspace() {
         let (path, mut ws) =
             workspace("module Consumer\nopen First\nopen Foreign\nlet read (value:Tag) = value\n");
@@ -5653,6 +5673,7 @@ mod tests {
             certify_type_names(&path, &mut ws, json!({}));
             let foreign = path.join("Foreign.dll");
             fs::write(&foreign, b"certified fixture Foreign.Other").unwrap();
+            ws.model.origin = project::ModelOrigin::Evaluated;
             ws.model.assembly_ownership_version = Some(1);
             let caller = &mut ws.model.projects[0];
             caller.source_assembly_paths =
@@ -5805,6 +5826,7 @@ mod tests {
             &mut ws,
             json!({"Tag":[{"sourceFullName":"Imported.Tag","genericArity":0,"identity":{"fullName":"Imported.Tag","assemblyPath":path.join("Certificate.dll"),"assemblyName":"Certificate"},"isNominal":true}]}),
         );
+        ws.model.origin = project::ModelOrigin::Evaluated;
         ws.model.assembly_ownership_version = Some(1);
         ws.model.exact = true;
         for project in &mut ws.model.projects {
@@ -5842,6 +5864,7 @@ mod tests {
             "omitted",
             "excluded-with-image",
             "legacy",
+            "legacy-omitted-evaluation",
         ] {
             ws.model = base.clone();
             let caller = ws
@@ -5867,6 +5890,24 @@ mod tests {
             if provenance == "legacy" {
                 ws.model.assembly_ownership_version = None;
             }
+            if provenance == "legacy-omitted-evaluation" {
+                use sha2::{Digest, Sha256};
+                let mut value = serde_json::to_value(&ws.model).unwrap();
+                value
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("assemblyOwnershipVersion");
+                value["completeness"] = json!("exact");
+                value["inputHashes"] = json!(ws.model.projects.iter().map(|p| json!({"path":p.path,"sha256":format!("{:x}", Sha256::digest(fs::read(&p.path).unwrap()))})).collect::<Vec<_>>());
+                for project in value["projects"].as_array_mut().unwrap() {
+                    project.as_object_mut().unwrap().remove("evaluation");
+                    project["membershipReusable"] = json!(true);
+                    project["environmentCertificate"] =
+                        crate::project::environment::empty_certificate();
+                    project["sourceMembership"] = json!([]);
+                }
+                ws.model = project::Model::from_evaluated(path.to_str().unwrap(), &value).unwrap();
+            }
             if provenance == "excluded" {
                 assert_eq!(
                     ws.model.source_project_closure(&caller_path).unwrap().len(),
@@ -5877,7 +5918,7 @@ mod tests {
                     .model
                     .source_instance_project(owner.to_str().unwrap(), Some(&caller_path))
                     .is_none());
-            } else if provenance != "legacy" {
+            } else if !provenance.starts_with("legacy") {
                 assert!(ws.model.source_project_closure(&caller_path).is_none());
             }
             ws.refresh_context().unwrap();
@@ -5932,6 +5973,7 @@ mod tests {
                 .collect::<String>();
             fs::write(path.join("Main.fsproj"), format!("<Project><ItemGroup>{references}<Compile Include=\"Main.fs\"/></ItemGroup></Project>")).unwrap();
             certify_type_names(&path, &mut ws, json!({}));
+            ws.model.origin = project::ModelOrigin::Evaluated;
             ws.model.assembly_ownership_version = Some(1);
             for project in &mut ws.model.projects {
                 project.source_assembly_paths = vec![std::path::Path::new(&project.path)
@@ -6004,6 +6046,92 @@ mod tests {
     }
 
     #[test]
+    fn document_metadata_project_edges_raw_transitive_property_is_not_visibility() {
+        raw_transitive_reference_control("<PropertyGroup><DisableTransitiveProjectReferences>true</DisableTransitiveProjectReferences></PropertyGroup>");
+    }
+
+    #[test]
+    fn document_metadata_project_edges_raw_ambient_transitive_property_is_not_visibility() {
+        if std::env::var_os("FN_TEST_RAW_REFERENCE_CHILD").is_some() {
+            raw_transitive_reference_control("");
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "typeflow::tests::document_metadata_project_edges_raw_ambient_transitive_property_is_not_visibility", "--nocapture"])
+            .env("FN_TEST_RAW_REFERENCE_CHILD", "1")
+            .env("DisableTransitiveProjectReferences", "true")
+            .status().unwrap();
+        assert!(
+            status.success(),
+            "Ambient reference-property control failed in its isolated process"
+        );
+    }
+
+    fn raw_transitive_reference_control(properties: &str) {
+        let (path, mut ws) =
+            workspace("module Consumer\nlet read (value:global.Imported.Tag) = value\n");
+        fs::write(
+            path.join("C.fs"),
+            "module Imported\ntype Tag = Tag of int\n",
+        )
+        .unwrap();
+        fs::write(path.join("B.fs"), "module B\nlet identity value = value\n").unwrap();
+        fs::write(
+            path.join("C.fsproj"),
+            "<Project><ItemGroup><Compile Include=\"C.fs\"/></ItemGroup></Project>",
+        )
+        .unwrap();
+        fs::write(path.join("B.fsproj"), "<Project><ItemGroup><ProjectReference Include=\"C.fsproj\"/><Compile Include=\"B.fs\"/></ItemGroup></Project>").unwrap();
+        fs::write(path.join("Main.fsproj"), format!("<Project>{properties}<ItemGroup><ProjectReference Include=\"B.fsproj\"/><Compile Include=\"Main.fs\"/><Reference Include=\"External\"/></ItemGroup></Project>")).unwrap();
+        fs::write(
+            path.join("External.cs"),
+            "namespace Imported;\npublic class Tag {}\n",
+        )
+        .unwrap();
+        ws.dispatch("workspace/index", &json!({})).unwrap();
+        let answer = query(&mut ws, &path, "navigation/definition", 1, 33);
+        let forbidden = json!([{"uri":project::uri(path.join("C.fs").to_str().unwrap()),"range":{"start":{"line":1,"character":5},"end":{"line":1,"character":8}}}]);
+        assert!(!(answer["completeness"] == "exact" && answer["locations"] == forbidden), "Raw project parsing has no compiler-visible transitive reference certificate: {answer}");
+        ws.dispatch("document/open", &json!({"path":path.join("Main.fs"),"text":"module Consumer\nlet read (value:global.Imported.Tag) = value\n","version":1})).unwrap();
+        let local = ws
+            .dispatch(
+                "navigation/definition",
+                &json!({"path":path.join("Main.fs"),"line":1,"character":39,"documentVersion":1}),
+            )
+            .unwrap();
+        let declaration = json!({"uri":project::uri(path.join("Main.fs").to_str().unwrap()),"range":{"start":{"line":1,"character":10},"end":{"line":1,"character":15}}});
+        assert_eq!(
+            local["completeness"], "exact",
+            "Closed local binder remains usable: {local}"
+        );
+        assert_eq!(local["locations"], json!([declaration]));
+        let references = ws.dispatch("navigation/references", &json!({"path":path.join("Main.fs"),"line":1,"character":39,"documentVersion":1,"includeDeclaration":true})).unwrap();
+        assert_ne!(
+            references["completeness"], "exact",
+            "Public parameter signature domain is still unknown: {references}"
+        );
+        assert_eq!(
+            references["locations"],
+            json!([declaration,{"uri":project::uri(path.join("Main.fs").to_str().unwrap()),"range":{"start":{"line":1,"character":39},"end":{"line":1,"character":44}}}])
+        );
+        ws.dispatch("document/change", &json!({"path":path.join("Main.fs"),"version":2,"text":"module Consumer\nlet read (value:global.Imported.Tag) = value\nlet localRead input =\n    let local = input\n    local\n"})).unwrap();
+        let local_references = ws.dispatch("navigation/references", &json!({"path":path.join("Main.fs"),"line":4,"character":5,"documentVersion":2,"includeDeclaration":true})).unwrap();
+        assert_eq!(
+            local_references["completeness"], "exact",
+            "Closed local references need no compiler reference graph: {local_references}"
+        );
+        assert_eq!(
+            local_references["locations"],
+            json!([
+                {"uri":project::uri(path.join("Main.fs").to_str().unwrap()),"range":{"start":{"line":3,"character":8},"end":{"line":3,"character":13}}},
+                {"uri":project::uri(path.join("Main.fs").to_str().unwrap()),"range":{"start":{"line":4,"character":4},"end":{"line":4,"character":9}}}
+            ])
+        );
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
     fn document_metadata_project_edges_transitive_owner_needs_callers_selected_image() {
         for root_selects_c in [false, true] {
             let source = "module Consumer\nlet read (value:global.Imported.Tag) = value\n";
@@ -6028,6 +6156,7 @@ mod tests {
                 json!({"Tag":[{"sourceFullName":"Imported.Tag","genericArity":0,"identity":{"fullName":"Imported.Tag","assemblyPath":path.join("Certificate.dll"),"assemblyName":"Certificate"},"isNominal":true}]})
             };
             certify_type_names(&path, &mut ws, names);
+            ws.model.origin = project::ModelOrigin::Evaluated;
             ws.model.assembly_ownership_version = Some(1);
             for project in &mut ws.model.projects {
                 project.source_assembly_paths = vec![std::path::Path::new(&project.path)
@@ -6144,6 +6273,7 @@ mod tests {
                 .collect::<String>();
             fs::write(path.join("Main.fsproj"), format!("<Project><ItemGroup>{references}<Compile Include=\"Main.fs\"/></ItemGroup></Project>")).unwrap();
             certify_type_names(&path, &mut ws, json!({}));
+            ws.model.origin = project::ModelOrigin::Evaluated;
             ws.model.assembly_ownership_version = Some(1);
             for project in &mut ws.model.projects {
                 project.compiler_args = vec!["--target:library".into()];
@@ -8046,7 +8176,7 @@ mod tests {
         fs::remove_dir_all(path).unwrap();
     }
     #[test]
-    fn literal_defines_preserve_cross_project_order_but_not_conditional_type_proofs() {
+    fn raw_literal_defines_require_evaluated_cross_project_visibility() {
         let source = "module Main\nopen Library\nlet read (person:Person)=person.Name\n";
         let (path, ws) = workspace(source);
         drop(ws);
@@ -8067,7 +8197,65 @@ mod tests {
             2,
             source.lines().nth(2).unwrap().rfind("Name").unwrap(),
         );
+        assert_ne!(
+            def["completeness"], "exact",
+            "Raw literal properties do not certify compiler reference visibility: {def}"
+        );
+        // Keep the original positive target under an explicitly evaluated
+        // reference model, rather than counting the new raw refusal as a pass.
+        use sha2::{Digest, Sha256};
+        let mut manifest = serde_json::to_value(&ws.model).unwrap();
+        manifest["assemblyOwnershipVersion"] = json!(1);
+        manifest["completeness"] = json!("exact");
+        manifest["inputHashes"] = json!(ws.model.projects.iter().map(|p| json!({"path":p.path,"sha256":format!("{:x}",Sha256::digest(fs::read(&p.path).unwrap()))})).collect::<Vec<_>>());
+        for project in manifest["projects"].as_array_mut().unwrap() {
+            project["evaluation"] = json!("design-time-fsc-arguments");
+            project["membershipReusable"] = json!(true);
+            project["environmentCertificate"] = crate::project::environment::empty_certificate();
+            project["sourceMembership"] = json!([]);
+            let output =
+                std::path::Path::new(project["path"].as_str().unwrap()).with_extension("dll");
+            project["sourceAssemblyPaths"] = json!([output]);
+            let edges = project["references"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| {
+                    let image = std::path::Path::new(p.as_str().unwrap()).with_extension("dll");
+                    json!({"projectPath":p,"assemblyPaths":[image],"referenceOutputAssembly":true})
+                })
+                .collect::<Vec<_>>();
+            let images = edges
+                .iter()
+                .map(|e| e["assemblyPaths"][0].clone())
+                .collect::<Vec<_>>();
+            project["projectReferenceBindings"] = json!(edges);
+            project["assemblyReferences"] = json!(images);
+            project["workspaceAssemblyReferences"] = json!(images);
+            project["referenceBindings"] = json!(images
+                .iter()
+                .map(|p| json!({"path":p,"isWorkspace":true}))
+                .collect::<Vec<_>>());
+            project["compilerArgs"] = json!(images
+                .iter()
+                .map(|p| format!("-r:{}", p.as_str().unwrap()))
+                .collect::<Vec<_>>());
+        }
+        ws.model = project::Model::from_evaluated(path.to_str().unwrap(), &manifest).unwrap();
+        ws.refresh_context().unwrap();
+        ws.refresh_snapshot().unwrap();
+        let def = query(
+            &mut ws,
+            &path,
+            "navigation/definition",
+            2,
+            source.lines().nth(2).unwrap().rfind("Name").unwrap(),
+        );
         assert_eq!(def["completeness"], "exact", "{def}");
+        assert_eq!(
+            def["locations"],
+            json!([{"uri":project::uri(library.join("Library.fs").to_str().unwrap()),"range":{"start":{"line":1,"character":13},"end":{"line":1,"character":17}}}])
+        );
         assert!(def["locations"][0]["uri"]
             .as_str()
             .unwrap()

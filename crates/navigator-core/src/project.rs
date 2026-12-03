@@ -70,6 +70,8 @@ pub struct ProjectReferenceBinding {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Model {
+    #[serde(skip)]
+    pub origin: ModelOrigin,
     #[serde(
         default,
         rename = "assemblyOwnershipVersion",
@@ -85,6 +87,15 @@ pub struct Model {
     pub inputs: Vec<String>,
     #[serde(skip)]
     pub validation_metrics: crate::validation::Metrics,
+}
+
+/// Set by the loading path, never deserialized from an artifact discriminator.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ModelOrigin {
+    #[default]
+    Unknown,
+    RawDiscovery,
+    Evaluated,
 }
 
 pub fn normalize(path: impl AsRef<Path>) -> String {
@@ -394,6 +405,7 @@ impl Discovery {
             files = sources;
         }
         Ok(Model {
+            origin: ModelOrigin::RawDiscovery,
             assembly_ownership_version: None,
             validation_metrics: Default::default(),
             root,
@@ -779,6 +791,7 @@ impl Model {
             })
             .unwrap_or_default();
         let model = Self {
+            origin: ModelOrigin::Evaluated,
             assembly_ownership_version: value
                 .get("assemblyOwnershipVersion")
                 .and_then(Value::as_u64)
