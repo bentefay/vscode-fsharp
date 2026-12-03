@@ -1512,6 +1512,126 @@ impl Workspace {
         Ok(Some(case.clone()))
     }
 
+    // A typed scrutinee identifies the DU independently of the pattern spelling.
+    // Admit only a directly visible local case introduced after competing opens;
+    // the annotation alone cannot rule out a later case/active pattern binding.
+    fn locally_constrained_pattern_case(
+        &mut self,
+        path: &str,
+        parsed: &ParsedFile,
+        constructor: usize,
+        depth: usize,
+    ) -> Result<Option<crate::syntax::PatternDeclaration>> {
+        if !self.proof_step(depth)
+            || parsed.qualifier(constructor).is_some()
+            || project::has_signature(path, &self.query_domain)
+        {
+            return Ok(None);
+        }
+        let Some(pattern) = parsed
+            .pattern_bindings
+            .iter()
+            .find(|p| p.constructor == constructor)
+        else {
+            return Ok(None);
+        };
+        let Some((annotation_path, at, text)) =
+            self.explicit_annotation(path, parsed, pattern.scrutinee, depth + 1)?
+        else {
+            return Ok(None);
+        };
+        if annotation_path != path || !supported(parsed, at) {
+            return Ok(None);
+        }
+        let Some((name, args)) = nominal_application(&text) else {
+            return Ok(None);
+        };
+        if !args.is_empty() {
+            return Ok(None);
+        }
+        let Some(identity) = self.logical_source_type(path, parsed, at, name, 0)? else {
+            return Ok(None);
+        };
+        if identity.path != path {
+            return Ok(None);
+        }
+        let Some(owner) = parsed
+            .nominal_declarations
+            .iter()
+            .find(|d| d.token == identity.token)
+        else {
+            return Ok(None);
+        };
+        let usage = &parsed.tokens[constructor];
+        let current = parsed.module_at(constructor).unwrap_or("");
+        let Some(case) = parsed.pattern_declarations.iter().find(|d| {
+            d.kind == "union-case"
+                && d.type_owner.as_deref() == Some(owner.name.as_str())
+                && d.scope_start == owner.start
+                && d.name == usage.text
+                && !d.qualified_only
+                && d.scope_start < usage.start
+                && usage.start < d.scope_end
+                && (d.module == current || current.starts_with(&format!("{}.", d.module)))
+        }) else {
+            return Ok(None);
+        };
+        // Attributes on the DU can change case qualification. Parent-module
+        // attributes govern imports of that module, not these direct lexical
+        // declarations: no module import boundary is crossed by this route.
+        // Later AutoOpen effects still participate in effective_imports_since.
+        if parsed.attributes.iter().any(|a| a.owner == owner.name)
+            || !self.nominal_accessible(
+                path,
+                parsed,
+                case.token,
+                &case.accessibility,
+                path,
+                parsed,
+                constructor,
+            )
+            || parsed.pattern_declarations.iter().any(|d| {
+                d.token != case.token
+                    && d.name == case.name
+                    && case.scope_start <= d.scope_start
+                    && d.scope_start <= usage.start
+                    && usage.start < d.scope_end
+                    && (d.module == current || current.starts_with(&format!("{}.", d.module)))
+            })
+            || parsed
+                .declarations
+                .iter()
+                .chain(&parsed.potential_bindings)
+                .any(|d| {
+                    d.token != constructor
+                        && d.name == case.name
+                        && d.visible_start <= usage.start
+                        && usage.start < d.scope_end
+                })
+        {
+            return Ok(None);
+        }
+        if self
+            .effective_imports_since(path, parsed, constructor, case.scope_start)?
+            .iter()
+            .any(|o| {
+                case.scope_start < o.offset && o.offset < usage.start && usage.start < o.scope_end
+            })
+            || parsed.uncertain.iter().any(|u| {
+                u.start < usage.end
+                    && case.scope_start < u.end
+                    && u.name.as_deref().is_none_or(|n| n == case.name)
+                    && uncertainty_can_bind_name(u, path, path, usage.start, &case.name)
+                    && !(u.start == usage.start
+                        && u.name.as_deref() == Some(case.name.as_str())
+                        && u.reason == "Uppercase pattern requires constructor/literal lookup")
+            })
+        {
+            return Ok(None);
+        }
+        Ok(Some(case.clone()))
+    }
+
     // Initial source-DU payload envelope: a nongeneric declaration whose
     // parameter annotation is resolved in the declaration's own environment.
     fn qualified_union_payload(
@@ -1523,16 +1643,19 @@ impl Workspace {
         arity: Option<usize>,
         depth: usize,
     ) -> Result<Option<TypeIdentity>> {
-        let (owner_path, case) =
-            if let Some(case) = self.qualified_source_case(path, parsed, callee, depth + 1)? {
-                (path.to_owned(), case)
-            } else if let Some((symbol, Some(case))) =
-                self.ordered_source_export(path, parsed, callee, depth + 1)?
-            {
-                (symbol.path, case)
-            } else {
-                return Ok(None);
-            };
+        let (owner_path, case) = if let Some(case) =
+            self.locally_constrained_pattern_case(path, parsed, callee, depth + 1)?
+        {
+            (path.to_owned(), case)
+        } else if let Some(case) = self.qualified_source_case(path, parsed, callee, depth + 1)? {
+            (path.to_owned(), case)
+        } else if let Some((symbol, Some(case))) =
+            self.ordered_source_export(path, parsed, callee, depth + 1)?
+        {
+            (symbol.path, case)
+        } else {
+            return Ok(None);
+        };
         let loaded = if owner_path == path {
             None
         } else {
@@ -5869,6 +5992,145 @@ mod tests {
         .unwrap();
         certify_type_names(&path, &mut ws, json!({}));
         (path, ws)
+    }
+    #[test]
+    fn nominal_local_union_payload_inside_attributed_module() {
+        let source = "[<RequireQualifiedAccess>]\nmodule Consumer\nopen External\nmodule Types =\n    type Finished = { Detail:int }\n    type State = | Finished of Finished\n    module State =\n        let read (state:State) =\n            match state with\n            | Finished item -> item.Detail\n";
+        let (path, mut ws) = workspace(source);
+        certify_type_names(&path, &mut ws, json!({}));
+        partial_provider_inventory(&path, &mut ws);
+        let answer = query(&mut ws, &path, "navigation/definition", 9, 36);
+        assert_eq!(answer["completeness"], "exact", "{answer}");
+        assert_eq!(
+            answer["locations"],
+            json!([{"uri":project::uri(path.join("Main.fs").to_str().unwrap()),"range":{"start":{"line":4,"character":22},"end":{"line":4,"character":28}}}])
+        );
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn nominal_local_union_pattern_payload_after_partial_open() {
+        let source = "module Consumer\nopen External\nmodule Types =\n    type Finished = { Detail:int }\n    type State = | Finished of Finished\n    module State =\n        let read (state:State) =\n            match state with\n            | Finished item -> item.Detail\n";
+        let (path, mut ws) = workspace(source);
+        certify_type_names(&path, &mut ws, json!({}));
+        partial_provider_inventory(&path, &mut ws);
+        for phase in 0..3 {
+            let shift = usize::from(phase == 1);
+            if phase == 1 {
+                ws.dispatch("document/change", &json!({"path":path.join("Main.fs"),"version":1,"text":format!("// dirty offset\n{source}")})).unwrap();
+            } else if phase == 2 {
+                drop(ws);
+                ws = Workspace::open(&json!({"root":path})).unwrap();
+                certify_type_names(&path, &mut ws, json!({}));
+                partial_provider_inventory(&path, &mut ws);
+            }
+            let answer = query(&mut ws, &path, "navigation/definition", 8 + shift, 36);
+            assert_eq!(answer["completeness"], "exact", "phase={phase}: {answer}");
+            assert_eq!(
+                answer["locations"],
+                json!([{"uri":project::uri(path.join("Main.fs").to_str().unwrap()),"range":{"start":{"line":3+shift,"character":22},"end":{"line":3+shift,"character":28}}}])
+            );
+            // Complete lexical reference oracle authored from this entire fixture.
+            let references = query(&mut ws, &path, "navigation/references", 8 + shift, 23);
+            assert_eq!(references["completeness"], "exact", "{references}");
+            assert_eq!(
+                references["locations"],
+                json!([{"uri":project::uri(path.join("Main.fs").to_str().unwrap()),"range":{"start":{"line":8+shift,"character":31},"end":{"line":8+shift,"character":35}}}])
+            );
+            let fields = query(&mut ws, &path, "navigation/references", 3 + shift, 22);
+            assert_eq!(fields["completeness"], "exact", "{fields}");
+            assert_eq!(
+                fields["locations"],
+                // The established reference ABI covers the full projection item.Detail.
+                json!([{"uri":project::uri(path.join("Main.fs").to_str().unwrap()),"range":{"start":{"line":8+shift,"character":31},"end":{"line":8+shift,"character":42}}}])
+            );
+        }
+        assert_eq!(ws.index.counters.helper_starts, 0);
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn nominal_local_union_payload_competition_and_declaration_scope() {
+        let prefix = "module Consumer\nopen External\nmodule Types =\n    type Payload = { Detail:int }\n    type State = | Wrapped of Payload\n";
+        let read = "    module Reader =\n        let read (state:State) =\n            match state with\n            | Wrapped item -> item.Detail\n";
+        let (path, mut ws) = workspace(&format!("{prefix}{read}"));
+        certify_type_names(&path, &mut ws, json!({}));
+        partial_provider_inventory(&path, &mut ws);
+        for (version, (middle, expected)) in [
+            ("", true),
+            // The payload annotation is resolved at the case, before this type.
+            ("    type Payload = { Other:int }\n", true),
+            ("    module Sibling =\n        open External\n", true),
+            ("    open External\n", false),
+            ("    type State = { Other:int }\n", false),
+            (
+                "    [<AutoOpen>]\n    module Later =\n        let marker = 0\n",
+                false,
+            ),
+            ("    type Later = | Wrapped of Payload\n", false),
+            ("    let (|Wrapped|) value = value\n", false),
+            ("    let Wrapped = 1\n", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let source = format!("{prefix}{middle}{read}");
+            let line = source.lines().count() - 1;
+            let col = source.lines().last().unwrap().find("Detail").unwrap();
+            ws.dispatch(
+                "document/change",
+                &json!({"path":path.join("Main.fs"),"version":version+1,"text":source}),
+            )
+            .unwrap();
+            let answer = query(&mut ws, &path, "navigation/definition", line, col);
+            if expected {
+                assert_eq!(answer["completeness"], "exact", "{middle}: {answer}");
+                assert_eq!(
+                    answer["locations"],
+                    json!([{"uri":project::uri(path.join("Main.fs").to_str().unwrap()),"range":{"start":{"line":3,"character":21},"end":{"line":3,"character":27}}}])
+                );
+            } else {
+                assert_ne!(answer["completeness"], "exact", "{middle}: {answer}");
+                assert!(answer["locations"].as_array().unwrap().is_empty());
+            }
+        }
+        for (version, source) in [
+            format!(
+                "{}{}",
+                prefix.replace(
+                    "    type State",
+                    "    [<RequireQualifiedAccess>]\n    type State"
+                ),
+                read
+            ),
+            format!("{prefix}{}", read.replace("(state:State)", "state")),
+            format!(
+                "{prefix}{}",
+                read.replace("(state:State)", "(state:Missing)")
+            ),
+            format!("{prefix}{}", read.replace("Wrapped item", "Unknown item")),
+            format!(
+                "{}{}",
+                prefix.replace("of Payload", "of (Payload * Payload)"),
+                read
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let line = source.lines().count() - 1;
+            let col = source.lines().last().unwrap().find("Detail").unwrap();
+            ws.dispatch(
+                "document/change",
+                &json!({"path":path.join("Main.fs"),"version":version+20,"text":source}),
+            )
+            .unwrap();
+            let answer = query(&mut ws, &path, "navigation/definition", line, col);
+            assert_ne!(answer["completeness"], "exact", "{source}: {answer}");
+            assert!(answer["locations"].as_array().unwrap().is_empty());
+        }
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
     }
     #[test]
     fn nominal_local_after_partial_open_preserves_later_open_and_sibling_boundaries() {
