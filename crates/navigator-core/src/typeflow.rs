@@ -5519,6 +5519,30 @@ mod tests {
         fs::remove_dir_all(path).unwrap();
     }
     #[test]
+    fn foreign_project_metadata_scoped_child_cannot_authorize_an_unbound_workspace() {
+        let (path, mut ws) =
+            workspace("module Consumer\nopen First\nopen Foreign\nlet read (value:Tag) = value\n");
+        fs::write(
+            path.join("Source.fs"),
+            "module First\ntype Tag = { Value:int }\n",
+        )
+        .unwrap();
+        fs::write(path.join("Main.fsproj"), "<Project><ItemGroup><Compile Include=\"Source.fs\"/><Compile Include=\"Main.fs\"/></ItemGroup></Project>").unwrap();
+        certify_type_names(&path, &mut ws, json!({}));
+        let file = ws.builtin_path.clone().unwrap();
+        let mut data: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        data["schemaVersion"] = json!(4);
+        data["importContextVersion"] = json!(1);
+        data["importContext"] = json!({"requestedReferencePaths":[path.join("Certificate.dll")],"sourceExcludedAssemblyPaths":[],"requestedNames":["Some","None","ValueSome","ValueNone","option","voption","int","string"]});
+        data["scopeNames"]["Foreign"] = json!([{"kind":"namespace","sourceFullName":"Foreign"}]);
+        fs::write(file, data.to_string()).unwrap();
+        let answer = query(&mut ws, &path, "navigation/definition", 3, 16);
+        assert_ne!(answer["completeness"], "exact", "Schema4 child has no active evaluated-project binding; Source.fs1:5-8 is not certified: {answer}");
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
     fn foreign_project_metadata_omission_cannot_certify_an_earlier_source_type() {
         let (path, mut ws) =
             workspace("module Consumer\nopen First\nopen Foreign\nlet read (value:Tag) = value\n");

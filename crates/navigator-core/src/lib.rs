@@ -762,6 +762,11 @@ impl Workspace {
                 Some(builtins::Environment::load(&path, &mut self.index.db)?);
         }
         let environment = self.builtin_environment.as_ref().unwrap();
+        // A project-specific child is not a workspace-wide inventory. Its
+        // validated index/model/variant binding must select it explicitly.
+        if environment.import_context.is_some() {
+            return Ok(false);
+        }
         if !environment.valid()? {
             return Ok(false);
         }

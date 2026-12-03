@@ -11,6 +11,7 @@ use std::{
 };
 #[path = "environment_coverage.rs"]
 mod coverage;
+pub(crate) use coverage::ImportContext;
 #[path = "inventory.rs"]
 mod inventory;
 
@@ -40,6 +41,7 @@ pub(crate) struct LoadMetrics {
     pub total_micros: u64,
 }
 pub(crate) struct Environment {
+    pub import_context: Option<ImportContext>,
     data: Value,
     inputs: Vec<Input>,
     references: HashMap<String, HashSet<String>>,
@@ -294,6 +296,7 @@ impl Environment {
             }
         }
         Ok(Self {
+            import_context: coverage::import_context(&data)?,
             data: Value::Object(retained),
             inputs: captured,
             references,

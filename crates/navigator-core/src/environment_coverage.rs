@@ -5,9 +5,62 @@ use serde_json::Value;
 use std::collections::HashSet;
 
 pub const SCOPED_CONTRACT: &str = "scoped-external-declaration-inventory-v1";
+pub const DEFAULT_NAMES: [&str; 8] = [
+    "Some",
+    "None",
+    "ValueSome",
+    "ValueNone",
+    "option",
+    "voption",
+    "int",
+    "string",
+];
+
+#[derive(Clone, Debug, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ImportContext {
+    pub requested_reference_paths: Vec<String>,
+    pub source_excluded_assembly_paths: Vec<String>,
+    pub requested_names: Vec<String>,
+}
+
+pub(crate) fn import_context(data: &Value) -> Result<Option<ImportContext>> {
+    if data["schemaVersion"] != 4 {
+        ensure!(
+            data.get("importContext").is_none() && data.get("importContextVersion").is_none(),
+            "Unversioned import applicability"
+        );
+        return Ok(None);
+    }
+    ensure!(
+        data["importContextVersion"] == 1,
+        "Unsupported project import context version"
+    );
+    let context: ImportContext = serde_json::from_value(data["importContext"].clone())?;
+    ensure!(
+        !context.requested_reference_paths.is_empty() && context.requested_names == DEFAULT_NAMES,
+        "Project import context lacks the fixed complete request"
+    );
+    for paths in [
+        &context.requested_reference_paths,
+        &context.source_excluded_assembly_paths,
+    ] {
+        ensure!(
+            paths.len() <= 4096
+                && paths.iter().collect::<HashSet<_>>().len() == paths.len()
+                && paths
+                    .iter()
+                    .all(|p| std::path::Path::new(p).is_absolute()
+                        && crate::project::normalize(p) == *p),
+            "Invalid project import context paths"
+        );
+    }
+    Ok(Some(context))
+}
 
 pub fn validate(data: &Value) -> Result<bool> {
-    if data["schemaVersion"] == 2 {
+    let contextual = import_context(data)?.is_some();
+    if data["schemaVersion"] == 2 || contextual && data["completeness"] == "exact" {
         ensure!(
             data["completeness"] == "exact"
                 && data["typeNameInventory"] == "all-external-type-declarations"
@@ -15,10 +68,16 @@ pub fn validate(data: &Value) -> Result<bool> {
                 && data.get("unknownDomains").is_none(),
             "Legacy complete inventory cannot carry unknown domains"
         );
+        ensure!(
+            !contextual
+                || data["scopeNameInventory"] == "all-external-namespace-and-module-declarations"
+                    && data["termNameInventory"] == "all-external-expression-bindings",
+            "Project import context requires complete scope and term inventories"
+        );
         return Ok(true);
     }
     ensure!(
-        data["schemaVersion"] == 3
+        (data["schemaVersion"] == 3 || contextual)
             && data["environmentCoverageVersion"] == 1
             && data["certificateScope"] == SCOPED_CONTRACT
             && data["completeness"] == "partial"
@@ -105,6 +164,36 @@ mod tests {
                 "reason":"type-provider","providerRoot":"Example.JsonProvider","observedNamespace":"Example",
                 "coverage":{"namespaceExports":"unknown","autoOpenExports":"unknown","nestedTypes":"unknown","members":"unknown"}}]})
     }
+    #[test]
+    fn foreign_project_metadata_scoped_child_preserves_complete_and_unknown_domains() {
+        let context = json!({"requestedReferencePaths":["/selected/Provider.dll"],"sourceExcludedAssemblyPaths":[],"requestedNames":["Some","None","ValueSome","ValueNone","option","voption","int","string"]});
+        let mut partial = scoped();
+        partial["schemaVersion"] = json!(4);
+        partial["importContextVersion"] = json!(1);
+        partial["importContext"] = context.clone();
+        assert!(!validate(&partial).unwrap());
+        let complete = json!({"schemaVersion":4,"importContextVersion":1,"importContext":context,"completeness":"exact","typeNameInventory":"all-external-type-declarations","scopeNameInventory":"all-external-namespace-and-module-declarations","termNameInventory":"all-external-expression-bindings","certificateScope":"selected-reference-declaration-inventory"});
+        assert!(validate(&complete).unwrap());
+        for (field, value) in [
+            ("requestedReferencePaths", json!([])),
+            ("requestedReferencePaths", json!(["relative.dll"])),
+            ("requestedReferencePaths", json!(["/A.dll", "/A.dll"])),
+            ("sourceExcludedAssemblyPaths", json!(["/A.dll", "/A.dll"])),
+            ("requestedNames", json!(["Tag"])),
+        ] {
+            let mut invalid = complete.clone();
+            invalid["importContext"][field] = value;
+            assert!(validate(&invalid).is_err(), "{field}: {invalid}");
+        }
+        for version in [json!(null), json!(2), json!("1")] {
+            let mut invalid = complete.clone();
+            invalid["importContextVersion"] = version;
+            assert!(validate(&invalid).is_err());
+        }
+        partial["unknownDomains"][0]["coverage"]["namespaceExports"] = json!("absent");
+        assert!(validate(&partial).is_err());
+    }
+
     #[test]
     fn provider_namespace_autoopen_and_members_never_certify_absence() {
         let input = scoped();
