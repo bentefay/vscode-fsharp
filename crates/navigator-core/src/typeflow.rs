@@ -899,9 +899,21 @@ impl Workspace {
         if self.builtin_path.is_none() {
             return Ok(None);
         }
-        let Some(identity) = self.named_type(path, parsed, call.receiver, &qualifier, depth + 1)?
-        else {
-            return Ok(None);
+        // A receiver value and a nominal static owner are separate lookup
+        // domains. A bound value may never fall through to a same-spelled type.
+        let instance = self.value_type(path, parsed, call.receiver, depth + 1)?;
+        let (identity, static_access) = if let Some(identity) = instance {
+            (identity, false)
+        } else {
+            if self.resolve(path, parsed, call.receiver)?.is_some() {
+                return Ok(None);
+            }
+            let Some(identity) =
+                self.named_type(path, parsed, call.receiver, &qualifier, depth + 1)?
+            else {
+                return Ok(None);
+            };
+            (identity, true)
         };
         let loaded = if identity.path == path {
             None
@@ -916,7 +928,10 @@ impl Workspace {
         else {
             return Ok(None);
         };
-        if record.base_type.is_some() || !record.type_parameters.is_empty() {
+        if record.base_type.is_some()
+            || !record.type_parameters.is_empty()
+            || (!static_access && record.kind != "class")
+        {
             return Ok(None);
         }
         let local_root = if identity.path == path {
@@ -924,14 +939,16 @@ impl Workspace {
         } else {
             None
         };
-        if !self.term_qualification_clear_except(
-            path,
-            parsed,
-            call.receiver,
-            &qualifier,
-            depth + 1,
-            Some(AllowedTerm::StaticMethodOwner(local_root)),
-        )? {
+        if static_access
+            && !self.term_qualification_clear_except(
+                path,
+                parsed,
+                call.receiver,
+                &qualifier,
+                depth + 1,
+                Some(AllowedTerm::StaticMethodOwner(local_root)),
+            )?
+        {
             return Ok(None);
         }
         let methods = owner
@@ -944,7 +961,7 @@ impl Workspace {
         }
         // With one ordinary static declaration there is no overload choice to
         // infer. Literal classification is needed only for a competing family.
-        if methods.len() == 1 {
+        if static_access && methods.len() == 1 {
             let method = methods[0];
             if method.supported
                 && method.is_static
@@ -973,7 +990,8 @@ impl Workspace {
         let mut selected = Vec::new();
         for method in methods {
             if !method.supported
-                || !method.is_static
+                || method.is_static != static_access
+                || (!static_access && method.accessibility != "public")
                 || method.parameters.len() != 1
                 || !self.nominal_accessible(
                     &identity.path,
@@ -988,13 +1006,25 @@ impl Workspace {
                 return Ok(None);
             }
             let parameter = &method.parameters[0];
-            let Some(kind) = self.primitive_annotation(
-                &identity.path,
-                owner,
-                parameter.token,
-                &parameter.type_name,
-            )?
-            else {
+            // An inapplicable instance member can leave extension lookup
+            // relevant. Require the argument and parameter identities, including
+            // a closed primitive alias environment, even for a sole member.
+            let kind = if static_access {
+                self.primitive_annotation(
+                    &identity.path,
+                    owner,
+                    parameter.token,
+                    &parameter.type_name,
+                )?
+            } else {
+                self.factory_primitive(
+                    &identity.path,
+                    owner,
+                    parameter.token,
+                    &parameter.type_name,
+                )?
+            };
+            let Some(kind) = kind else {
                 return Ok(None);
             };
             let matches = matches!(call.args.as_slice(),[crate::syntax::ArgumentSource::IntrinsicLiteral(crate::syntax::IntrinsicLiteral::String)] if kind=="string")
@@ -5489,6 +5519,55 @@ mod tests {
         fs::remove_dir_all(path).unwrap();
     }
     #[test]
+    fn document_metadata_project_edges_preserve_selected_source_owner() {
+        for reverse in [false, true] {
+            let (path, mut ws) =
+                workspace("module Consumer\nlet read (value: global.Imported.Tag) = value\n");
+            let shared = path.join("Shared.fs");
+            fs::write(&shared, "module Imported\ntype Tag = Tag of int\n").unwrap();
+            fs::write(
+                path.join("Owner.fsproj"),
+                "<Project><ItemGroup><Compile Include=\"Shared.fs\"/></ItemGroup></Project>",
+            )
+            .unwrap();
+            fs::write(path.join("Metadata.csproj"), "<Project/>").unwrap();
+            let references = if reverse {
+                ["Metadata.csproj", "Owner.fsproj"]
+            } else {
+                ["Owner.fsproj", "Metadata.csproj"]
+            };
+            let references = references
+                .iter()
+                .map(|name| format!("<ProjectReference Include=\"{name}\"/>"))
+                .collect::<String>();
+            fs::write(path.join("Main.fsproj"), format!("<Project><ItemGroup>{references}<Compile Include=\"Main.fs\"/></ItemGroup></Project>")).unwrap();
+            certify_type_names(&path, &mut ws, json!({}));
+            let answer = query(&mut ws, &path, "navigation/definition", 1, 33);
+            assert_eq!(answer["completeness"], "exact", "{answer}");
+            assert_eq!(
+                answer["locations"],
+                json!([{"uri":project::uri(shared.to_str().unwrap()),"range":{"start":{"line":1,"character":5},"end":{"line":1,"character":8}}}])
+            );
+            let caller = path.join("Main.fsproj").to_string_lossy().into_owned();
+            ws.model
+                .projects
+                .iter_mut()
+                .find(|p| p.path == caller)
+                .unwrap()
+                .references
+                .push(path.join("Missing.fsproj").to_string_lossy().into_owned());
+            assert!(
+                ws.model
+                    .source_instance_project(shared.to_str().unwrap(), Some(&caller))
+                    .is_none(),
+                "An omitted F# owner graph must still refuse selection"
+            );
+            drop(ws);
+            fs::remove_dir_all(path).unwrap();
+        }
+    }
+
+    #[test]
     fn document_linked_nominal_owner_requires_a_selected_project_instance() {
         for owners in [vec!["A"], vec!["B"], vec!["A", "B"]] {
             let (path, mut ws) =
@@ -6898,6 +6977,121 @@ mod tests {
         assert!(ws.compiled_with_visible_signature(&file, &visible));
         ws.model.projects[0].files.swap(0, 1);
         assert!(!ws.compiled_with_visible_signature(&file, &visible));
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    fn certify_string_environment(path: &PathBuf, ws: &mut Workspace) {
+        let id = json!({"fullName":"Microsoft.FSharp.Core.string", "assemblyName":"FSharp.Core"});
+        certify_type_environment(
+            path,
+            ws,
+            json!({"string":[{"genericArity":0,"identity":id,"sourceFullName":"Microsoft.FSharp.Core.string","isAbbreviation":true}]}),
+            json!({"string":[{"genericArity":0,"identity":id,"isBuiltin":true,"canonicalType":{"identity":{"fullName":"System.String"}}}]}),
+        );
+    }
+
+    #[test]
+    fn instance_method_applicability_uses_receiver_and_parameter_identities() {
+        let head = "module Main\ntype Journal() =\n    member _.Append(value:string) = ()\n";
+        for tail in [
+            "let write (log:Journal) = log.Append \"entry\"\n",
+            "type Worker(log:Journal) =\n    member _.Run() = log.Append \"entry\"\n",
+            "type Worker(log:Journal) =\n    member _.Run() =\n        task {\n            log.Append \"entry\"\n        }\n",
+        ] {
+            let source = format!("{head}{tail}");
+            let (path, mut ws) = workspace(&source);
+            certify_string_environment(&path, &mut ws);
+            let (line, text) = source.lines().enumerate().find(|(_, l)| l.contains("log.Append")).unwrap();
+            let answer = query(&mut ws, &path, "navigation/definition", line, text.find("Append").unwrap());
+            assert_eq!(answer["completeness"], "exact", "{source}\n{answer}");
+            assert_eq!(answer["locations"], json!([{"uri":project::uri(path.join("Main.fs").to_str().unwrap()),"range":{"start":{"line":2,"character":13},"end":{"line":2,"character":19}}}]));
+            drop(ws);
+            fs::remove_dir_all(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn instance_method_applicability_does_not_guess_unknown_or_shadowed_arguments() {
+        let original = "module Main\ntype Journal() =\n    member _.Append(value:string) = ()\nlet write (log:Journal) = log.Append \"entry\"\n";
+        for source in [
+            original.replace("(log:Journal)", "log"),
+            original.replace("\"entry\"", "1"),
+            original.replace("log.Append", "(let log = 1 in log).Append"),
+            original.replace("type Journal", "type string = int\ntype Journal"),
+            original.replace("member _.Append", "member private _.Append"),
+            original.replace("Journal() =", "Journal() =\n    inherit Parent()"),
+            original.replace("Append(value:string)", "Append<'T>(value:'T)"),
+            original.replace(
+                "let write",
+                "    member _.Append(value:obj) = ()\nlet write",
+            ),
+        ] {
+            let (path, mut ws) = workspace(&source);
+            certify_string_environment(&path, &mut ws);
+            let (line, text) = source.lines().enumerate().last().unwrap();
+            let answer = query(
+                &mut ws,
+                &path,
+                "navigation/definition",
+                line,
+                text.rfind("Append").unwrap(),
+            );
+            assert_ne!(answer["completeness"], "exact", "{source}\n{answer}");
+            drop(ws);
+            fs::remove_dir_all(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn instance_method_applicability_tracks_current_arguments_and_target_ranges() {
+        let source = "module Main\ntype Journal() =\n    member _.Append(value:string) = ()\nlet write (log:Journal) = log.Append \"entry\"\n";
+        let (path, mut ws) = workspace(source);
+        certify_string_environment(&path, &mut ws);
+        for (version, prefix, argument, exact) in [
+            (1, "", "1", false),
+            (2, "// shifted\n", "\"entry\"", true),
+            (3, "", "1", false),
+        ] {
+            let text = format!("{prefix}{}", source.replace("\"entry\"", argument));
+            ws.dispatch(
+                "document/change",
+                &json!({"path":path.join("Main.fs"),"version":version,"text":text}),
+            )
+            .unwrap();
+            let line = if prefix.is_empty() { 3 } else { 4 };
+            let col = text.lines().nth(line).unwrap().find("Append").unwrap();
+            let params = json!({"path":path.join("Main.fs"),"line":line,"character":col,"documentVersion":version});
+            let answer = ws.dispatch("navigation/definition", &params).unwrap();
+            assert_eq!(answer["completeness"] == "exact", exact, "{answer}");
+            if exact {
+                assert_eq!(
+                    answer["locations"][0]["range"],
+                    json!({"start":{"line":3,"character":13},"end":{"line":3,"character":19}})
+                );
+            }
+            let mut stale = params.clone();
+            stale["documentVersion"] = json!(version - 1);
+            assert!(ws.dispatch("navigation/definition", &stale).is_err());
+        }
+        ws.dispatch("document/close", &json!({"path":path.join("Main.fs")}))
+            .unwrap();
+        let answer = query(&mut ws, &path, "navigation/definition", 3, 30);
+        assert_eq!(answer["completeness"], "exact", "{answer}");
+        assert_eq!(
+            answer["locations"][0]["range"],
+            json!({"start":{"line":2,"character":13},"end":{"line":2,"character":19}})
+        );
+        drop(ws);
+        let mut restarted = Workspace::open(&json!({"root":path})).unwrap();
+        certify_string_environment(&path, &mut restarted);
+        let answer = query(&mut restarted, &path, "navigation/definition", 3, 30);
+        assert_eq!(answer["completeness"], "exact", "{answer}");
+        assert_eq!(
+            answer["locations"][0]["range"],
+            json!({"start":{"line":2,"character":13},"end":{"line":2,"character":19}})
+        );
+        assert_eq!(restarted.index.counters.helper_starts, 0);
+        drop(restarted);
         fs::remove_dir_all(path).unwrap();
     }
 

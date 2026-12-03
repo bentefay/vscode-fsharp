@@ -423,22 +423,9 @@ impl Workspace {
         else {
             return false;
         };
-        let mut todo = vec![project.path.clone()];
-        let mut seen = HashSet::new();
-        while let Some(reference) = todo.pop() {
-            if !seen.insert(reference.clone()) {
-                continue;
-            }
-            let mut matches = self.model.projects.iter().filter(|p| p.path == reference);
-            let Some(p) = matches.next() else {
-                return false;
-            };
-            if matches.next().is_some() || !p.exact {
-                return false;
-            }
-            todo.extend(p.references.iter().cloned());
-        }
-        true
+        self.model
+            .source_project_closure(&project.path)
+            .is_some_and(|projects| projects.iter().all(|p| p.exact))
     }
     // Signatures can pair with differently named implementations. A factory
     // proof retains the whole-project guard. For an ordinary implementation
@@ -5266,7 +5253,12 @@ mod integration_tests {
         }
         // Once contextual summaries are warm, the normal fallback retains all
         // other files too; the saved origin subset must not replace this union.
-        assert_eq!(full.len(), 19, "closed={closed}; stats={}", ws.stats().unwrap());
+        assert_eq!(
+            full.len(),
+            19,
+            "closed={closed}; stats={}",
+            ws.stats().unwrap()
+        );
         for i in 0..17 {
             let expected = json!({"uri":uri(root.join(format!("Other{i}.fs")).to_str().unwrap()),"range":{"start":{"line":1,"character":4},"end":{"line":1,"character":8}}});
             assert!(full.contains(&expected), "{closed}");

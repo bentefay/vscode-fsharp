@@ -940,23 +940,9 @@ impl Model {
             > 1
     }
     pub fn context_exact(&self, path: &str) -> bool {
-        fn check(model: &Model, p: &Project, seen: &mut HashSet<String>) -> bool {
-            if !p.exact {
-                return false;
-            }
-            if !seen.insert(p.path.clone()) {
-                return true;
-            }
-            p.references.iter().all(|r| {
-                model
-                    .projects
-                    .iter()
-                    .find(|x| &x.path == r)
-                    .is_some_and(|x| check(model, x, seen))
-            })
-        }
-        self.project_for(path)
-            .is_some_and(|p| check(self, p, &mut HashSet::new()))
+        self.source_instance_project(path, None)
+            .and_then(|p| self.source_project_closure(&p.path))
+            .is_some_and(|projects| projects.iter().all(|p| p.exact))
     }
     pub fn tree(&self) -> Value {
         solution_tree::tree(self)

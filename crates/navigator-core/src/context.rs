@@ -127,6 +127,33 @@ impl Project {
     }
 }
 impl Model {
+    /// Source ownership follows the F# graph emitted by Evaluation.workspace.
+    /// Foreign project edges remain metadata/reference inputs; ignoring them
+    /// here never certifies absence of their namespace or member exports.
+    pub(crate) fn source_project_closure(&self, root: &str) -> Option<Vec<&Project>> {
+        let mut pending = vec![root.to_owned()];
+        let mut seen = HashSet::new();
+        let mut result = Vec::new();
+        while let Some(name) = pending.pop() {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let mut matches = self.projects.iter().filter(|p| p.path == name);
+            let Some(project) = matches.next() else {
+                if name != root && !name.to_ascii_lowercase().ends_with(".fsproj") {
+                    continue;
+                }
+                return None;
+            };
+            if matches.next().is_some() {
+                return None;
+            }
+            pending.extend(project.references.iter().cloned());
+            result.push(project);
+        }
+        Some(result)
+    }
+
     pub fn source_instance_project(
         &self,
         path: &str,
@@ -147,20 +174,13 @@ impl Model {
             if caller.files.iter().any(|f| f == path) {
                 return Some(caller);
             }
-            let mut reachable = HashSet::new();
-            let mut queue = caller.references.clone();
             let mut result = None;
-            while let Some(name) = queue.pop() {
-                if !reachable.insert(name.clone()) {
-                    continue;
-                }
-                let p = unique_project(&name)?;
-                queue.extend(p.references.clone());
-                if p.files.iter().any(|f| f == path) {
+            for project in self.source_project_closure(&caller.path)? {
+                if project.files.iter().any(|f| f == path) {
                     if result.is_some() {
                         return None;
                     }
-                    result = Some(p);
+                    result = Some(project);
                 }
             }
             result

@@ -3957,7 +3957,6 @@ impl Extractor<'_> {
                             continue;
                         };
                         let mut supported = header.kind() == "method_or_prop_defn"
-                            && is_static
                             && !generic_owner
                             && !in_interface
                             && !forbidden
@@ -8102,7 +8101,14 @@ type Factory =
             .filter(|m| m.name == "Pick")
             .collect();
         assert_eq!(methods.len(), 7);
-        assert_eq!(methods.iter().filter(|m| m.supported).count(), 1);
+        assert_eq!(methods.iter().filter(|m| m.supported).count(), 2);
+        assert_eq!(
+            methods
+                .iter()
+                .filter(|m| m.supported && m.is_static)
+                .count(),
+            1
+        );
     }
     #[test]
     fn method_literal_facts_reject_operators_suffixes_interpolation_and_unknown_arguments() {
