@@ -63,6 +63,21 @@ wire idle polling/readiness/continuation, cancel jobs on close/model replacement
 and retain ordinary invalidation after adoption. This module alone does not add
 those hooks or imply source-index readiness means context readiness.
 
+Indexed provider requests now start that validation job on the first contextual
+query. The existing scanning continuation remains pending while idle work polls
+the job, revalidates publication under the unchanged foreground allowance, and
+then indexes the accepted model. Shutdown, workspace disposal, mode reset and
+explicit model replacement cancel an outstanding job. Failed preparation becomes
+a labelled limited state rather than an endless continuation. Evaluated manifest
+replacement is also a watched context input after adoption. Explicit tree/index
+operations retain their synchronous path and supersede a pending lazy job.
+
+This hydration does not make the partial environment complete. A later imported
+namespace with unknown provider exposure can still shadow an earlier source
+type. The resolver reports that negative-lookup blocker and preserves incomplete
+candidates. A globally qualified, positively resolved source declaration remains
+eligible independently; it does not establish complete public references.
+
 Run the actual model test in the same CLI environment as preparation:
 
 ```sh

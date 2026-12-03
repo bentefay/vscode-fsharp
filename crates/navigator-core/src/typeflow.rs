@@ -81,6 +81,7 @@ pub(crate) struct ProofState {
     pub exhausted: bool,
     pub metadata_used: bool,
     pub builtins_used: bool,
+    pub lookup_blocker: Option<String>,
     pub trace_references: bool,
     pub reference_notes: std::collections::HashMap<(String, usize), String>,
 }
@@ -100,6 +101,7 @@ impl Default for ProofState {
             exhausted: false,
             metadata_used: false,
             builtins_used: false,
+            lookup_blocker: None,
             trace_references: false,
             reference_notes: Default::default(),
         }
@@ -165,6 +167,7 @@ impl ProofState {
         self.attributes.clear();
         self.pairs.clear();
         self.reference_notes.clear();
+        self.lookup_blocker = None;
         self.retained_bytes = 0;
     }
 }
@@ -1365,6 +1368,15 @@ impl Workspace {
             .unwrap()
             .type_names(&self.index.db, simple)?
         else {
+            if self
+                .builtin_environment
+                .as_ref()
+                .unwrap()
+                .has_unknown_provider_domains()
+                && self.type_proofs.lookup_blocker.is_none()
+            {
+                self.type_proofs.lookup_blocker = Some(format!("Type-provider namespace/AutoOpen exports are unknown; cannot rule out a competing type at {name}"));
+            }
             return Ok(Lookup::Unknown);
         };
         let matching = entries
@@ -5417,6 +5429,44 @@ mod tests {
     }
     fn certify_type_names(path: &PathBuf, ws: &mut Workspace, names: Value) {
         certify_type_environment(path, ws, names, json!({}));
+    }
+    #[test]
+    fn document_scoped_provider_inventory_keeps_unknown_imports_distinct_from_source_identity() {
+        let source="module M\nmodule Types =\n    type Item = { Value:int }\nopen Types\nopen External\nlet useItem (x: Item) = x\nlet qualified (x:global.M.Types.Item) = x\n";
+        let (path, mut ws) = workspace(source);
+        certify_type_names(&path, &mut ws, json!({}));
+        let inventory = ws.builtin_path.as_ref().unwrap();
+        let mut env: Value = serde_json::from_slice(&fs::read(inventory).unwrap()).unwrap();
+        env["schemaVersion"] = json!(3);
+        env["environmentCoverageVersion"] = json!(1);
+        env["certificateScope"] = json!("scoped-external-declaration-inventory-v1");
+        env["completeness"] = json!("partial");
+        env["typeNameInventory"] = json!("known-external-type-declarations");
+        env["scopeNameInventory"] = json!("known-external-namespace-and-module-declarations");
+        env["termNameInventory"] = json!("known-external-expression-bindings");
+        env["referenceBindings"][0]["assemblyName"] = json!("Certificate");
+        env["referenceBindings"][0]["isWorkspace"] = json!(false);
+        env["unknownDomains"] = json!([{"assemblyIdentity":{"assemblyPath":path.join("Certificate.dll"),"assemblyName":"Certificate","fullName":"Certificate"},"reason":"type-provider","providerRoot":"External.Provider","observedNamespace":"External","coverage":{"namespaceExports":"unknown","autoOpenExports":"unknown","nestedTypes":"unknown","members":"unknown"}}]);
+        fs::write(inventory, env.to_string()).unwrap();
+        let unknown = query(&mut ws, &path, "navigation/definition", 5, 16);
+        assert_ne!(unknown["completeness"], "exact");
+        assert!(
+            unknown["reason"].as_str().unwrap().contains("provider"),
+            "Unknown provider exposure needs a specific diagnostic: {unknown}"
+        );
+        let positive = query(&mut ws, &path, "navigation/definition", 6, 32);
+        assert_eq!(positive["completeness"], "exact", "{positive}");
+        assert_eq!(
+            positive["locations"],
+            json!([{"uri":project::uri(path.join("Main.fs").to_str().unwrap()),"range":{"start":{"line":2,"character":9},"end":{"line":2,"character":13}}}])
+        );
+        let references = query(&mut ws, &path, "navigation/references", 6, 32);
+        assert_ne!(
+            references["completeness"], "exact",
+            "source identity does not close public references"
+        );
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
     }
     fn certify_type_environment(path: &PathBuf, ws: &mut Workspace, names: Value, types: Value) {
         use sha2::{Digest, Sha256};

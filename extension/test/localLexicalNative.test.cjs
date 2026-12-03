@@ -194,10 +194,12 @@ for (const [name, source, declaration, cursor] of [
         assert.deepEqual(ranges(await editor.providers.definition.provideDefinition(document, current, editor.uncancelled)), [expected]);
         proof(editor, document);
       }
-      const definitionResult = editor.api.lastResult;
       for (const includeDeclaration of [true, false]) {
         assert.equal(await editor.providers.references.provideReferences(document, current, { includeDeclaration }, editor.uncancelled), undefined);
-        assert.equal(editor.api.lastResult, definitionResult, 'Unavailable references must not publish a new exact result');
+        assert.equal(editor.api.lastResult.completeness, 'unavailable', 'Pending or rejected context must not manufacture exact references');
+        assert.deepEqual(editor.api.lastResult.locations, []);
+        assert.equal(editor.api.lastResult.documentProofId, undefined);
+        assert.equal(editor.api.lastResult.proofScope, undefined);
       }
     }
   });

@@ -576,14 +576,41 @@ impl Workspace {
             owner,
         }
     }
+    fn start_context_validation(&mut self) -> Result<()> {
+        let path = self
+            .evaluated_model_path
+            .clone()
+            .context("Missing evaluated model path")?;
+        self.background.context_job = Some(project::preparation::ValidationJob::start(
+            self.root.clone(),
+            path,
+        )?);
+        self.background.context_metrics = None;
+        self.background.requested = true;
+        self.background.phase = "scanning";
+        self.background.reason = None;
+        self.background.generation += 1;
+        Ok(())
+    }
     fn ensure_model(&mut self) -> Result<()> {
         if self.model_loaded {
             return Ok(());
+        }
+        if self.mode == Mode::Indexed
+            && self.evaluated_model_path.is_some()
+            && foreground::is_active()
+        {
+            if self.background.phase != "limited" && self.background.context_job.is_none() {
+                self.start_context_validation()?;
+            }
+            return Err(background::Pending.into());
         }
         if matches!(self.background.phase, "scanning" | "limited") && foreground::is_active() {
             return Err(background::Pending.into());
         }
         let started = Instant::now();
+        // Explicit evaluation/index/tree work supersedes any pending lazy job.
+        self.background.context_job = None;
         let model = if let Some(path) = &self.evaluated_model_path {
             Model::from_evaluated(
                 &self.root,
@@ -622,6 +649,7 @@ impl Workspace {
     }
 
     fn install_model(&mut self, model: Model) -> Result<()> {
+        self.background.context_job = None;
         self.model = model;
         if let Some(observation) = &mut self.demand_observation {
             observation.invalidate();
@@ -653,6 +681,13 @@ impl Workspace {
         ) {
             self.watcher_reliable = true;
             let mut dirs = HashSet::from([PathBuf::from(&self.root)]);
+            if let Some(parent) = self
+                .evaluated_model_path
+                .as_deref()
+                .and_then(|p| Path::new(p).parent())
+            {
+                dirs.insert(parent.to_path_buf());
+            }
             if self.evaluated_model_path.is_none() {
                 dirs.extend(self.discovery_directories.iter().cloned());
             }
@@ -952,7 +987,8 @@ impl Workspace {
                 {
                     context_changed = true;
                 }
-                if self.model.inputs.contains(&normalize(&p))
+                if self.evaluated_model_path.as_deref() == Some(normalize(&p).as_str())
+                    || self.model.inputs.contains(&normalize(&p))
                     || membership_event
                         && self
                             .model
@@ -1307,6 +1343,8 @@ impl Workspace {
             ),
             "shutdown" => {
                 self.helper = None;
+                self.background.context_job = None;
+                self.background.requested = false;
                 Ok(json!({"shutdown":true}))
             }
             _ => bail!("Unknown method {method}"),
@@ -2363,7 +2401,8 @@ impl Workspace {
             }
         }
         self.request_definition_can_progress = method == "navigation/definition"
-            && p.get("projectPath").and_then(Value::as_str).is_none();
+            && (self.evaluated_model_path.is_some()
+                || p.get("projectPath").and_then(Value::as_str).is_none());
         if self.mode == Mode::Indexed
             && self.evaluated_model_path.is_none()
             && !self.model_loaded
@@ -2568,6 +2607,12 @@ impl Workspace {
             }
             if self.type_proofs.builtins_used {
                 value["builtinDependent"] = json!(true);
+            }
+            if value["completeness"] != "exact" {
+                if let Some(reason) = &self.type_proofs.lookup_blocker {
+                    value["reason"] = json!(reason);
+                    value["diagnostics"] = json!([reason]);
+                }
             }
             // Persist only the native proof result; semantic oracle output never
             // leaks into indexed answers with weaker freshness guarantees.
@@ -4684,6 +4729,86 @@ mod integration_tests {
         assert!(ws.index.counters.files_parsed < 6);
         assert_eq!(ws.index.counters.helper_starts, 0);
         drop(ws);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn document_pending_context_rejects_changed_input_and_shutdown_cancels() {
+        use sha2::{Digest, Sha256};
+        let (root, original) = fixture();
+        drop(original);
+        let project = root.join("Test.fsproj");
+        let manifest = root.join("model.json");
+        let model = json!({"completeness":"exact","projects":[{"path":project,"name":"Test",
+            "files":[root.join("A.fs"),root.join("B.fs"),root.join("Main.fs")],"membershipReusable":true,
+            "environmentCertificate":project::environment::empty_certificate()}],"inputs":[project],
+            "inputHashes":[{"path":project,"sha256":format!("{:x}",Sha256::digest(fs::read(&project).unwrap()))}]});
+        fs::write(&manifest, model.to_string()).unwrap();
+        let mut ws = Workspace::open(&json!({"root":root,"evaluatedModelPath":manifest})).unwrap();
+        let cursor = json!({"path":root.join("Main.fs"),"line":3,"character":13});
+        assert!(ws.dispatch("navigation/definition", &cursor).unwrap()["indexing"].is_object());
+        fs::write(&project, "<Project/>").unwrap();
+        let until = Instant::now() + std::time::Duration::from_secs(10);
+        while ws.background_pending() && Instant::now() < until {
+            ws.background_step(cancellation::CancellationToken::new())
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(!ws.model_loaded);
+        assert_eq!(ws.background.phase, "limited");
+        assert!(ws.background.reason.as_ref().unwrap().contains("stale"));
+        let result = ws.dispatch("navigation/definition", &cursor).unwrap();
+        assert_ne!(result["completeness"], "exact");
+        assert!(
+            result.get("indexing").is_none(),
+            "failed preparation is not an infinite continuation"
+        );
+        ws.background.phase = "idle";
+        ws.start_context_validation().unwrap();
+        ws.dispatch("shutdown", &json!({})).unwrap();
+        assert!(ws.background.context_job.is_none());
+        assert!(!ws.background_pending());
+        drop(ws);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn document_cold_evaluated_context_hydrates_without_explicit_index() {
+        use sha2::{Digest, Sha256};
+        let (root, original) = fixture();
+        drop(original);
+        let project = root.join("Test.fsproj");
+        let manifest = root.join("model.json");
+        let model = json!({"completeness":"exact","projects":[{
+            "path":project,"name":"Test","files":[root.join("A.fs"),root.join("B.fs"),root.join("Main.fs")],
+            "membershipReusable":true,"environmentCertificate":project::environment::empty_certificate()
+        }],"inputs":[project],"inputHashes":[{"path":project,"sha256":format!("{:x}",Sha256::digest(fs::read(&project).unwrap()))}],"padding":" ".repeat(64*1024)});
+        fs::write(&manifest, model.to_string()).unwrap();
+        for _ in 0..2 {
+            let mut ws =
+                Workspace::open(&json!({"root":root,"evaluatedModelPath":manifest})).unwrap();
+            let cursor = json!({"path":root.join("Main.fs"),"line":3,"character":13});
+            let cold = ws.dispatch("navigation/definition", &cursor).unwrap();
+            assert_eq!(cold["completeness"], "unavailable");
+            assert!(
+                cold["indexing"].is_object(),
+                "cold context has a continuation: {cold}"
+            );
+            let until = Instant::now() + std::time::Duration::from_secs(10);
+            while ws.background_pending() && Instant::now() < until {
+                ws.background_step(cancellation::CancellationToken::new())
+                    .unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert!(ws.model_loaded, "context must hydrate during idle work");
+            let ready = ws.dispatch("navigation/definition", &cursor).unwrap();
+            assert_eq!(ready["completeness"], "exact", "{ready}");
+            assert!(ready["locations"][0]["uri"]
+                .as_str()
+                .unwrap()
+                .ends_with("/B.fs"));
+            assert_eq!(ws.index.counters.helper_starts, 0);
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -33,6 +33,8 @@ pub(crate) struct Background {
     indexed: usize,
     reused: usize,
     pub(crate) reason: Option<String>,
+    pub(crate) context_job: Option<project::preparation::ValidationJob>,
+    pub(crate) context_metrics: Option<project::preparation::Metrics>,
     overflow: Arc<AtomicBool>,
 }
 impl Default for Background {
@@ -54,6 +56,8 @@ impl Default for Background {
             indexed: 0,
             reused: 0,
             reason: None,
+            context_job: None,
+            context_metrics: None,
             overflow: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -64,7 +68,9 @@ impl Background {
             "indexComplete":self.phase=="ready","entriesVisited":self.entries,
             "projectsDiscovered":self.projects,"filesDiscovered":self.files,
             "filesIndexed":self.indexed,"filesReused":self.reused,"slices":self.slices,
-            "generation":self.generation,"reason":self.reason,"modelProvisional":self.raw_model})
+            "generation":self.generation,"reason":self.reason,"modelProvisional":self.raw_model,
+            "contextPreparation":self.context_job.as_ref().map(|job| json!({"kind":"evaluated-model","elapsedMicros":job.elapsed_micros()})),
+            "contextValidation":self.context_metrics})
     }
     fn changed(&mut self, root: &str) -> bool {
         let mut changed = self.overflow.swap(false, Ordering::AcqRel);
@@ -136,6 +142,7 @@ impl Workspace {
         }
     }
     pub(crate) fn finish_explicit_discovery(&mut self) {
+        self.background.context_job = None;
         self.background.scan = None;
         self.background.index_order = None;
         if let Some(observation) = &mut self.demand_observation {
@@ -158,6 +165,8 @@ impl Workspace {
         Ok(())
     }
     fn invalidate_background_model(&mut self) -> Result<()> {
+        self.background.context_job = None;
+        self.background.context_metrics = None;
         self.background.scan = None;
         self.background.index_order = None;
         if let Some(observation) = &mut self.demand_observation {
@@ -287,6 +296,7 @@ impl Workspace {
                 self.background.phase = "limited";
                 self.background.reason = Some(error.to_string());
                 self.background.scan = None;
+                self.background.context_job = None;
                 Ok(())
             }
             Ok(()) => Ok(()),
@@ -305,6 +315,31 @@ impl Workspace {
             return Ok(());
         }
         self.background.slices += 1;
+        if !self.model_loaded && self.evaluated_model_path.is_some() {
+            if self.background.context_job.is_none() {
+                self.start_context_validation()?;
+            }
+            let Some(validated) = self.background.context_job.as_mut().unwrap().poll()? else {
+                return Ok(());
+            };
+            self.background.context_job = None;
+            // Reopen/revalidate all certificates at publication under the same
+            // foreground allowance; background completion alone is not trust.
+            let (model, metrics) = {
+                let _publication = foreground::Scope::enter();
+                let result = validated.revalidate()?;
+                foreground::check()?;
+                result
+            };
+            self.install_model(model)?;
+            self.background.context_metrics = Some(metrics);
+            self.model_load_micros += metrics.background_micros + metrics.publication_micros;
+            self.background.raw_model = false;
+            self.background.phase = "indexing";
+            self.background.files = self.model.files.len();
+            self.background.projects = self.model.projects.len();
+            return Ok(());
+        }
         if !self.model_loaded {
             if self.background.scan.is_none() {
                 self.background.generation += 1;

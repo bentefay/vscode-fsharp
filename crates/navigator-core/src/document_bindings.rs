@@ -485,13 +485,15 @@ mod tests {
 
     #[test]
     fn document_binding_scan_observes_shared_remaining_work() {
-        let mut source = String::from("module M\ntype Counter() =\n");
+        let mut source = String::from("module M\n");
         for i in 0..200 {
-            source.push_str(&format!("    let value{i} = {i}\n"));
+            source.push_str(&format!("let value{i} = {i}\n"));
         }
-        source.push_str("    member _.Read() = value199\n");
-        let parsed = crate::treesitter::parse_document(&source);
-        let token = parsed.token_at(202, 22).unwrap();
+        source.push_str("let result = value199\n");
+        // Exercise the shared summary lookup directly, independent of transient
+        // process-wide RSS changes from concurrently running parser tests.
+        let parsed = crate::syntax::parse(&source);
+        let token = parsed.token_at(201, 13).unwrap();
         assert!(parsed.local_binding(token).is_some());
         let _budget = crate::document_budget::Scope::enter();
         assert!(crate::document_budget::spend(499_900));
