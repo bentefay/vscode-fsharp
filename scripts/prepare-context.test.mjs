@@ -54,6 +54,15 @@ test('scoped publication keeps distinct ordered requests and binds every child b
   assert.match(result.catalogCoverage, /unavailable/);
 });
 
+test('scoped helper header key order does not change applicability equality', async t => {
+  const f = scopedFixture(t, ({value}) => { value.importContext = {
+    requestedNames: value.importContext.requestedNames,
+    sourceExcludedAssemblyPaths: value.importContext.sourceExcludedAssemblyPaths,
+    requestedReferencePaths: value.importContext.requestedReferencePaths}; });
+  const result = await exportProjectEnvironments(f.options);
+  assert.equal(result.contextCount, 2);
+});
+
 test('a mismatched child records each project failure and publishes no index', async t => {
   const f = scopedFixture(t, ({value}) => { value.importContext = {...value.importContext, requestedNames: ['Tag']}; });
   await assert.rejects(exportProjectEnvironments(f.options), /exact project import request/);

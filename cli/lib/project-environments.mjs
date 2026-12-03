@@ -4,7 +4,10 @@ import path from 'node:path';
 
 export const defaultImportNames = ['Some', 'None', 'ValueSome', 'ValueNone', 'option', 'voption', 'int', 'string'];
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
-const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+const canonical = value => Array.isArray(value) ? `[${value.map(canonical).join(',')}]`
+  : value && typeof value === 'object' ? `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}`
+  : JSON.stringify(value);
+const same = (left, right) => canonical(left) === canonical(right);
 
 // Generation publication stays with the caller. No reuse across projects,
 // identity aliases, helper on query, or source-project build is introduced.
