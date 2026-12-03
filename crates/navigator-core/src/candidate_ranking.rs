@@ -129,7 +129,10 @@ impl UseEvidence {
             }
         }
         if (self.type_position || self.alias_rhs)
-            && (parsed.nominal_declarations.contains(&token)
+            && (parsed
+                .nominal_declarations
+                .iter()
+                .any(|declaration| declaration.token == token)
                 || parsed.type_aliases.iter().any(|alias| alias.token == token)
                 || parsed.record_types.iter().any(|owner| owner.token == token))
         {

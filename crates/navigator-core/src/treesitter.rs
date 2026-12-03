@@ -6,10 +6,10 @@ use crate::syntax::{
     CallArgumentContext, CallArgumentNameCandidate, Declaration, DeclaredParameterType,
     ExpressionTypeCandidate, ExpressionTypeRole, FactoryAtom, FunctionResultFact, FunctionReturn,
     Import, IntrinsicLiteral, LexicalOperator, LiteralProjectionSpan, MatchBranch, MatchExpression,
-    MemberAccess, MethodCall, MethodDeclaration, ModuleScope, OperatorBinding, ParsedFile,
-    PatternBinding, PatternDeclaration, PipelineApplication, PipelineArgument, RecordExpression,
-    RecordField, RecordPatternBinding, RecordType, Token, TypeAlias, TypeSource, TypeUse,
-    UncertainSpan, UnconstrainedMember, UnionCasePayload,
+    MemberAccess, MethodCall, MethodDeclaration, ModuleScope, NominalDeclaration, OperatorBinding,
+    ParsedFile, PatternBinding, PatternDeclaration, PipelineApplication, PipelineArgument,
+    RecordExpression, RecordField, RecordPatternBinding, RecordType, Token, TypeAlias, TypeSource,
+    TypeUse, UncertainSpan, UnconstrainedMember, UnionCasePayload,
 };
 use std::collections::{HashMap, HashSet};
 use std::{
@@ -3367,13 +3367,22 @@ impl Extractor<'_> {
                     | "enum_type_defn"
                     | "type_abbrev_defn"
             ) {
-                if let Some(token) = method_children(node)
+                if let Some(header) = method_children(node)
                     .into_iter()
                     .find(|n| n.kind() == "type_name")
-                    .and_then(type_declaration_name)
-                    .and_then(|n| self.token(n))
                 {
-                    self.parsed.nominal_declarations.push(token);
+                    let Some(token) = type_declaration_name(header).and_then(|n| self.token(n))
+                    else {
+                        continue;
+                    };
+                    self.parsed.nominal_declarations.push(NominalDeclaration {
+                        name: self.nominal_owner(token),
+                        token,
+                        generic_arity: type_parameters(header, self.source).len(),
+                        accessibility: declaration_accessibility(header, self.source).into(),
+                        start: node.start_byte(),
+                        scope_end: self.owner_end(token),
+                    });
                     self.extract_applied_attributes(
                         node,
                         &self.nominal_owner(token),

@@ -157,7 +157,12 @@ fn candidate_declaration_tokens(parsed: &ParsedFile) -> impl Iterator<Item = usi
         .iter()
         .chain(&parsed.potential_bindings)
         .map(|declaration| declaration.token)
-        .chain(parsed.nominal_declarations.iter().copied())
+        .chain(
+            parsed
+                .nominal_declarations
+                .iter()
+                .map(|declaration| declaration.token),
+        )
         .chain(
             parsed
                 .record_types
@@ -2811,8 +2816,10 @@ impl Workspace {
             .iter()
             .any(|r| r.fields.iter().any(|f| f.token == symbol.token))
             || method.is_some();
-        let is_type = origin.type_aliases.iter().any(|a| a.token == symbol.token)
-            || origin.record_types.iter().any(|r| r.token == symbol.token);
+        let is_type = origin
+            .nominal_declarations
+            .iter()
+            .any(|declaration| declaration.token == symbol.token);
         let is_record_field = origin.record_types.iter().any(|record| {
             record.kind == "record"
                 && record

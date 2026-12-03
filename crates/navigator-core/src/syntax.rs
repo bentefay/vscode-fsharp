@@ -436,6 +436,16 @@ pub struct LexicalOperator {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NominalDeclaration {
+    pub name: String,
+    pub token: usize,
+    pub generic_arity: usize,
+    pub accessibility: String,
+    pub start: usize,
+    pub scope_end: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ParsedFile {
     #[serde(default)]
     pub partial_pattern_definitions: Vec<usize>,
@@ -469,10 +479,10 @@ pub struct ParsedFile {
     pub modules: Vec<ModuleScope>,
     #[serde(default)]
     pub owned_types: Vec<ModuleScope>,
-    /// Explicit nominal declaration heads, including unions/enums that have no
-    /// record/member inference model. Candidate inventory only; not a binding proof.
+    /// Source declaration identities independent of record/member inference.
+    /// Scope, imports, accessibility and project visibility still need proof.
     #[serde(default)]
-    pub nominal_declarations: Vec<usize>,
+    pub nominal_declarations: Vec<NominalDeclaration>,
     /// Modules whose public contents are implicitly imported when their parent
     /// namespace/module is opened. `start` is the module's declaration offset.
     #[serde(default)]

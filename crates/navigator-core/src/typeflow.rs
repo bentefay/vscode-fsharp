@@ -1429,25 +1429,14 @@ impl Workspace {
                 return Ok(DeclarationLookup::Unknown);
             }
             let declarations = owner
-                .type_aliases
+                .nominal_declarations
                 .iter()
-                .filter(|a| {
-                    a.name == name
-                        && a.type_parameters.len() == arity
-                        && (candidate != path || a.start < offset)
+                .filter(|declaration| {
+                    declaration.name == name
+                        && declaration.generic_arity == arity
+                        && (candidate != path || declaration.start < offset)
                 })
-                .map(|a| (a.token, a.accessibility.as_str()))
-                .chain(
-                    owner
-                        .record_types
-                        .iter()
-                        .filter(|r| {
-                            r.name == name
-                                && r.type_parameters.len() == arity
-                                && (candidate != path || r.start < offset)
-                        })
-                        .map(|r| (r.token, r.accessibility.as_str())),
-                )
+                .map(|declaration| (declaration.token, declaration.accessibility.as_str()))
                 .collect::<Vec<_>>();
             for (at, access) in declarations {
                 if !supported(owner, at) {
@@ -1499,8 +1488,10 @@ impl Workspace {
         // This logical declaration namespace is distinct from canonical runtime
         // types used for receiver proofs. In particular, alias constructor
         // expressions never enter this route merely because names coincide.
-        if parsed.record_types.iter().any(|r| r.token == token)
-            || parsed.type_aliases.iter().any(|a| a.token == token)
+        if parsed
+            .nominal_declarations
+            .iter()
+            .any(|declaration| declaration.token == token)
         {
             return Ok(Some(self.source_symbol(
                 path,
@@ -1575,27 +1566,21 @@ impl Workspace {
         };
         let local = choices.iter().find_map(|choice| {
             parsed
-                .type_aliases
+                .nominal_declarations
                 .iter()
-                .filter(|a| {
-                    a.name == *choice
-                        && a.type_parameters.len() == arity
-                        && a.start < offset
-                        && offset < a.scope_end
+                .filter(|declaration| {
+                    declaration.name == *choice
+                        && declaration.generic_arity == arity
+                        && declaration.start < offset
+                        && offset < declaration.scope_end
                 })
-                .map(|a| (a.token, a.start, a.accessibility.as_str()))
-                .chain(
-                    parsed
-                        .record_types
-                        .iter()
-                        .filter(|r| {
-                            r.name == *choice
-                                && r.type_parameters.len() == arity
-                                && r.start < offset
-                                && offset < r.scope_end
-                        })
-                        .map(|r| (r.token, r.start, r.accessibility.as_str())),
-                )
+                .map(|declaration| {
+                    (
+                        declaration.token,
+                        declaration.start,
+                        declaration.accessibility.as_str(),
+                    )
+                })
                 .max_by_key(|d| d.1)
         });
         let mut imports = Vec::new();
@@ -4051,6 +4036,10 @@ impl Workspace {
         if parsed.explicit_constructor_heads.contains(&token)
             || parsed.type_uses.iter().any(|usage| usage.token == token)
             || parsed
+                .nominal_declarations
+                .iter()
+                .any(|declaration| declaration.token == token)
+            || parsed
                 .type_aliases
                 .iter()
                 .any(|alias| alias.token == token || alias.target_token == token)
@@ -5429,6 +5418,90 @@ mod tests {
     }
     fn certify_type_names(path: &PathBuf, ws: &mut Workspace, names: Value) {
         certify_type_environment(path, ws, names, json!({}));
+    }
+    #[test]
+    fn document_crossfile_nominal_heads_share_the_declaration_namespace() {
+        let declarations = "module Imported\ntype RecordHead = { Value:int }\ntype UnionHead = UnionHead of int\ntype EnumHead = | Zero = 0 | One = 1\ntype ClassHead() = class end\ntype InterfaceHead = abstract Get: unit -> int\ntype GenericHead<'a> = GenericHead of 'a\ntype AliasHead = RecordHead\n";
+        let cases = [
+            ("RecordHead", "RecordHead", 1, 15),
+            ("UnionHead", "UnionHead", 2, 14),
+            ("EnumHead", "EnumHead", 3, 13),
+            ("ClassHead", "ClassHead", 4, 14),
+            ("InterfaceHead", "InterfaceHead", 5, 18),
+            ("GenericHead", "GenericHead<int>", 6, 16),
+            ("AliasHead", "AliasHead", 7, 14),
+        ];
+        let mut source = "module Consumer\nopen Imported\n".to_owned();
+        for (index, (_, annotation, _, _)) in cases.iter().enumerate() {
+            source.push_str(&format!("let use{index} (x: {annotation}) = x\n"));
+        }
+        let (path, mut ws) = workspace(&source);
+        let imported = path.join("Imported.fs");
+        fs::write(&imported, declarations).unwrap();
+        let project = path.join("Main.fsproj");
+        fs::write(
+            &project,
+            fs::read_to_string(&project).unwrap().replace(
+                "<Compile Include=",
+                "<Compile Include=\"Imported.fs\"/><Compile Include=",
+            ),
+        )
+        .unwrap();
+        certify_type_names(&path, &mut ws, json!({}));
+        let mut failures = Vec::new();
+        for shift in 0..=1 {
+            // An acknowledged dependency edit replaces identities and ranges in
+            // both operations, including the complete reference domain.
+            if shift == 1 {
+                ws.dispatch("document/open", &json!({"path":imported,"version":1,"text":format!("// shifted dependency\n{declarations}")})).unwrap();
+            }
+            for (index, (name, _, line, end)) in cases.iter().enumerate() {
+                let answer = query(&mut ws, &path, "navigation/definition", index + 2, 13);
+                let target = json!([{"uri":project::uri(imported.to_str().unwrap()),"range":{"start":{"line":line+shift,"character":5},"end":{"line":line+shift,"character":end}}}]);
+                if answer["completeness"] != "exact" || answer["locations"] != target {
+                    failures.push(format!("{name}: {answer}"));
+                }
+                // The complete fixture domain is the two ordered source files.
+                // Case constructors share spelling with some types but not identity.
+                let references = ws.dispatch("navigation/references", &json!({"path":path.join("Main.fs"),"line":index+2,"character":13,"includeDeclaration":true})).unwrap();
+                let mut expected = target.as_array().unwrap().clone();
+                expected.push(json!({"uri":project::uri(path.join("Main.fs").to_str().unwrap()),"range":{"start":{"line":index+2,"character":13},"end":{"line":index+2,"character":13+name.len()}}}));
+                if *name == "RecordHead" {
+                    expected.push(json!({"uri":project::uri(imported.to_str().unwrap()),"range":{"start":{"line":7+shift,"character":17},"end":{"line":7+shift,"character":27}}}));
+                }
+                expected.sort_by_key(|location| location.to_string());
+                if references["completeness"] != "exact"
+                    || references["locations"] != json!(expected)
+                {
+                    failures.push(format!("references {name}: {references}"));
+                }
+            }
+        }
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+    #[test]
+    fn document_nominal_heads_preserve_arity_accessibility_and_compile_order() {
+        let source = "module Consumer\nlet hidden (x: global.Imported.HiddenHead) = x\nlet wrongArity (x: global.Imported.GenericHead) = x\nlet tooEarly (x: global.Later.LaterHead) = x\n";
+        let (path, mut ws) = workspace(source);
+        fs::write(path.join("Imported.fs"), "module Imported\ntype private HiddenHead = HiddenHead of int\ntype GenericHead<'a> = GenericHead of 'a\n").unwrap();
+        fs::write(
+            path.join("Later.fs"),
+            "module Later\ntype LaterHead = LaterHead of int\n",
+        )
+        .unwrap();
+        let project = path.join("Main.fsproj");
+        fs::write(&project, fs::read_to_string(&project).unwrap().replace(
+            "<Compile Include=\"Main.fs\"/>", "<Compile Include=\"Imported.fs\"/><Compile Include=\"Main.fs\"/><Compile Include=\"Later.fs\"/>"
+        )).unwrap();
+        certify_type_names(&path, &mut ws, json!({}));
+        for (line, column) in [(1, 31), (2, 35), (3, 32)] {
+            let answer = query(&mut ws, &path, "navigation/definition", line, column);
+            assert_ne!(answer["completeness"], "exact", "{answer}");
+        }
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
     }
     #[test]
     fn document_scoped_provider_inventory_keeps_unknown_imports_distinct_from_source_identity() {
