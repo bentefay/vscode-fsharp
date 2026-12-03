@@ -1,0 +1,217 @@
+{
+  "schemaVersion": 1,
+  "kind": "superseding-source-authored-oracle-correction",
+  "scope": "Bookkeeping only; no navigation fix and no modification of historical manifests or raw results",
+  "sourceHashes": {
+    "urgent-care/server/src/Consults.Domain/AggregateHelpers/Calls.fs": "d215b01600f9bb198a473d51820550178bb80608e910938366105e4a9900aa2c",
+    "common/server/src/Common.Domain/Aggregates/Calls.fs": "23b2d4ec4d4f1fd3d42d6275b4c2df2dc9bcd8beb3b644fd7dc41eb97e21f0cd"
+  },
+  "coordinateSystem": "Zero-based UTF-16",
+  "independentReview": {
+    "dispatch": "ctx_cba670016e0d",
+    "coordinatorConfirmation": "msg_64aa64c171ed",
+    "finding": "Left Call record label and right InProgress payload field are distinct identities"
+  },
+  "supersedes": [
+    {
+      "historicalCaseId": "urgent-record-field-discovery",
+      "query": {
+        "file": "urgent-care/server/src/Consults.Domain/AggregateHelpers/Calls.fs",
+        "line": 61,
+        "character": 14,
+        "token": "IsGroupCall"
+      },
+      "invalidHistoricalTarget": {
+        "file": "common/server/src/Common.Domain/Aggregates/Calls.fs",
+        "range": {
+          "start": {
+            "line": 437,
+            "character": 12
+          },
+          "end": {
+            "line": 437,
+            "character": 23
+          }
+        },
+        "text": "IsGroupCall"
+      },
+      "canonicalExpected": {
+        "kind": "exact",
+        "target": {
+          "file": "common/server/src/Common.Domain/Aggregates/Calls.fs",
+          "range": {
+            "start": {
+              "line": 713,
+              "character": 12
+            },
+            "end": {
+              "line": 713,
+              "character": 23
+            }
+          },
+          "text": "IsGroupCall"
+        }
+      },
+      "canonicalOwner": "Common.Domain.Aggregates.Calls.Types.Call",
+      "phase": "discovery"
+    },
+    {
+      "historicalCaseId": "urgent-record-field-ready",
+      "query": {
+        "file": "urgent-care/server/src/Consults.Domain/AggregateHelpers/Calls.fs",
+        "line": 61,
+        "character": 14,
+        "token": "IsGroupCall"
+      },
+      "invalidHistoricalTarget": {
+        "file": "common/server/src/Common.Domain/Aggregates/Calls.fs",
+        "range": {
+          "start": {
+            "line": 437,
+            "character": 12
+          },
+          "end": {
+            "line": 437,
+            "character": 23
+          }
+        },
+        "text": "IsGroupCall"
+      },
+      "canonicalExpected": {
+        "kind": "exact",
+        "target": {
+          "file": "common/server/src/Common.Domain/Aggregates/Calls.fs",
+          "range": {
+            "start": {
+              "line": 713,
+              "character": 12
+            },
+            "end": {
+              "line": 713,
+              "character": 23
+            }
+          },
+          "text": "IsGroupCall"
+        }
+      },
+      "canonicalOwner": "Common.Domain.Aggregates.Calls.Types.Call",
+      "phase": "ready"
+    },
+    {
+      "historicalCaseId": "urgent-record-field-restart-ready",
+      "query": {
+        "file": "urgent-care/server/src/Consults.Domain/AggregateHelpers/Calls.fs",
+        "line": 61,
+        "character": 14,
+        "token": "IsGroupCall"
+      },
+      "invalidHistoricalTarget": {
+        "file": "common/server/src/Common.Domain/Aggregates/Calls.fs",
+        "range": {
+          "start": {
+            "line": 437,
+            "character": 12
+          },
+          "end": {
+            "line": 437,
+            "character": 23
+          }
+        },
+        "text": "IsGroupCall"
+      },
+      "canonicalExpected": {
+        "kind": "exact",
+        "target": {
+          "file": "common/server/src/Common.Domain/Aggregates/Calls.fs",
+          "range": {
+            "start": {
+              "line": 713,
+              "character": 12
+            },
+            "end": {
+              "line": 713,
+              "character": 23
+            }
+          },
+          "text": "IsGroupCall"
+        }
+      },
+      "canonicalOwner": "Common.Domain.Aggregates.Calls.Types.Call",
+      "phase": "restart-ready"
+    }
+  ],
+  "separateRightPayloadOracle": {
+    "query": {
+      "file": "urgent-care/server/src/Consults.Domain/AggregateHelpers/Calls.fs",
+      "line": 61,
+      "character": 30,
+      "token": "IsGroupCall"
+    },
+    "expected": {
+      "kind": "exact",
+      "target": {
+        "file": "common/server/src/Common.Domain/Aggregates/Calls.fs",
+        "range": {
+          "start": {
+            "line": 437,
+            "character": 12
+          },
+          "end": {
+            "line": 437,
+            "character": 23
+          }
+        },
+        "text": "IsGroupCall"
+      }
+    },
+    "owner": "Common.Domain.Aggregates.Calls.Types.InProgress",
+    "relationship": "Separate query site; never substitute for the left-label historical request"
+  },
+  "reasoning": [
+    "The source line reads IsGroupCall = s.IsGroupCall; column14 selects the construction label and column30 selects the receiver member.",
+    "The construction has the Call projection field set and appears in the function annotated Option<Call>; Call.IsGroupCall is713:12-23.",
+    "The right s binder is the InProgress arm of the annotated CallState scrutinee; InProgress.IsGroupCall is437:12-23.",
+    "Backend candidate order was not used to author the targets; independent source review confirmed them.",
+    "Future derived manifests must use these exact positive corrections; historical matrices/results remain immutable."
+  ],
+  "historicalClassification": {
+    "original126": {
+      "validPass": 92,
+      "validFail": 31,
+      "invalidHistoricalOracle": 3
+    },
+    "auditRaw46": {
+      "rawPass": 33,
+      "rawFail": 13,
+      "validPass": 33,
+      "validFail": 10,
+      "invalidHistoricalOracle": 3
+    },
+    "diagnosticOptionObservationExcluded": true
+  },
+  "correctedEvidence": {
+    "report": ".cache/member-operator-v56/consults-positions-final/run/report.json",
+    "manifest": ".cache/member-operator-v56/consults-positions-final/manifest.json",
+    "positivePass": 0,
+    "positiveFail": 8,
+    "leftLabelPhases": [
+      "ready",
+      "dirty",
+      "restart-ready"
+    ],
+    "rightPayloadPhases": [
+      "discovery",
+      "ready",
+      "dirty",
+      "restart-discovery",
+      "restart-ready"
+    ],
+    "leftLabelDiscoveryRecheck": "Not executed in the corrected suite; source-authored canonical target applies to future discovery gate",
+    "accounting": "Separate corrected observations, not additional historical126 cases or navigation fixes"
+  },
+  "remainingLimitations": [
+    "Left contextual record-owner propagation unavailable",
+    "Right imported CallState/provider exclusion unavailable",
+    "Public reference closure unproven"
+  ]
+}
