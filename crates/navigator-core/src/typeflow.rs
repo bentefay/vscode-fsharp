@@ -2314,6 +2314,14 @@ impl Workspace {
         parsed: &ParsedFile,
         token: usize,
     ) -> Result<Option<Symbol>> {
+        // A case head and its payload must share the same proved identity.
+        // This local target is definition-only: it does not certify all uses
+        // of the exported union case or weaken reference-domain closure.
+        if let Some(case) = self.locally_constrained_pattern_case(path, parsed, token, 0)? {
+            return Ok(Some(self.source_symbol(
+                path, parsed, case.token, &case.name, false, false,
+            )));
+        }
         let symbol = self.reference_binding(path, parsed, token)?;
         let symbol = if symbol.is_none() {
             self.ordered_source_export(path, parsed, token, 0)?
@@ -6011,6 +6019,48 @@ mod tests {
         (path, ws)
     }
     #[test]
+    fn nominal_local_case_definitions_share_payload_owner_proof() {
+        let source="[<RequireQualifiedAccess>]\nmodule Consumer\nopen External\nmodule Types =\n    type Leaf = { Value:int }\n    type Detail = | Ended of Leaf\n    type Finished = { Detail:Detail }\n    type State = | Finished of Finished\n    module State =\n        let read (state:State) =\n            match state with\n            | Finished item ->\n                match item.Detail with\n                | Ended payload -> payload.Value\n";
+        let (path, mut ws) = workspace(source);
+        certify_type_names(&path, &mut ws, json!({}));
+        partial_provider_inventory(&path, &mut ws);
+        for phase in 0..3 {
+            let shift = usize::from(phase == 1);
+            if phase == 1 {
+                ws.dispatch("document/change",&json!({"path":path.join("Main.fs"),"version":1,"text":format!("// dirty shift\n{source}")})).unwrap();
+            } else if phase == 2 {
+                drop(ws);
+                ws = Workspace::open(&json!({"root":path})).unwrap();
+                certify_type_names(&path, &mut ws, json!({}));
+                partial_provider_inventory(&path, &mut ws);
+            }
+            for (line, col, target, start, end) in [(11, 14, 7, 19, 27), (13, 18, 5, 20, 25)] {
+                let answer = query(&mut ws, &path, "navigation/definition", line + shift, col);
+                assert_eq!(answer["completeness"], "exact", "{phase} {line}: {answer}");
+                assert_eq!(
+                    answer["locations"],
+                    json!([{"uri":project::uri(path.join("Main.fs").to_str().unwrap()),"range":{"start":{"line":target+shift,"character":start},"end":{"line":target+shift,"character":end}}}])
+                );
+                let refs = query(&mut ws, &path, "navigation/references", line + shift, col);
+                assert_ne!(
+                    refs["completeness"], "exact",
+                    "A local case target does not close its exported reference domain: {refs}"
+                );
+            }
+            // Independently authored complete lexical sets for the two binders.
+            for (line, col, usage, from, to) in [(11, 23, 12, 22, 26), (13, 24, 13, 35, 42)] {
+                let refs = query(&mut ws, &path, "navigation/references", line + shift, col);
+                assert_eq!(refs["completeness"], "exact", "{phase}: {refs}");
+                assert_eq!(
+                    refs["locations"],
+                    json!([{"uri":project::uri(path.join("Main.fs").to_str().unwrap()),"range":{"start":{"line":usage+shift,"character":from},"end":{"line":usage+shift,"character":to}}}])
+                );
+            }
+        }
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
     fn nominal_nested_union_payload_from_record_field_annotation() {
         let source = "[<RequireQualifiedAccess>]\nmodule Consumer\nopen External\nmodule Types =\n    type Leaf = { Value:int }\n    type Detail = | Ended of Leaf\n    type Finished = { Detail:Detail }\n    type State = | Finished of Finished\n    module State =\n        let read (state:State) =\n            match state with\n            | Finished item ->\n                match item.Detail with\n                | Ended payload -> payload.Value\n";
         let (path, mut ws) = workspace(source);
@@ -6259,6 +6309,21 @@ mod tests {
             } else {
                 assert_ne!(answer["completeness"], "exact", "{middle}: {answer}");
                 assert!(answer["locations"].as_array().unwrap().is_empty());
+            }
+            let case_column = source.lines().last().unwrap().find("Wrapped").unwrap();
+            let head = query(&mut ws, &path, "navigation/definition", line, case_column);
+            if expected {
+                assert_eq!(head["completeness"], "exact", "{middle}: {head}");
+                assert_eq!(
+                    head["locations"],
+                    json!([{"uri":project::uri(path.join("Main.fs").to_str().unwrap()),"range":{"start":{"line":4,"character":19},"end":{"line":4,"character":26}}}])
+                );
+            } else {
+                assert_ne!(
+                    head["completeness"], "exact",
+                    "Case heads retain the same competition guards: {middle}: {head}"
+                );
+                assert!(head["locations"].as_array().unwrap().is_empty());
             }
         }
         for (version, source) in [
