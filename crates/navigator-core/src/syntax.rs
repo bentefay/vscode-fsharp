@@ -447,6 +447,10 @@ pub struct ParsedFile {
     pub modules: Vec<ModuleScope>,
     #[serde(default)]
     pub owned_types: Vec<ModuleScope>,
+    /// Explicit nominal declaration heads, including unions/enums that have no
+    /// record/member inference model. Candidate inventory only; not a binding proof.
+    #[serde(default)]
+    pub nominal_declarations: Vec<usize>,
     /// Modules whose public contents are implicitly imported when their parent
     /// namespace/module is opened. `start` is the module's declaration offset.
     #[serde(default)]
@@ -459,6 +463,10 @@ pub struct ParsedFile {
     /// These formals belong to callbacks or genuinely nested function bodies.
     #[serde(default)]
     pub signature_independent_formals: Vec<usize>,
+    /// Sequential CE bindings whose lexical continuation is known. This does
+    /// not certify builder result types or remove general inference uncertainty.
+    #[serde(default)]
+    pub lexical_computation_scopes: Vec<[usize; 2]>,
     /// Ordinary source function formals, excluding method/constructor/AP roles.
     /// A paired signature can still correlate these unless independently tagged.
     #[serde(default)]
@@ -932,10 +940,12 @@ pub fn parse(src: &str) -> ParsedFile {
         uncertain,
         modules: Vec::new(),
         owned_types: Vec::new(),
+        nominal_declarations: Vec::new(),
         auto_opens: Vec::new(),
         attributes: Vec::new(),
         non_value_tokens: Vec::new(),
         signature_independent_formals: Vec::new(),
+        lexical_computation_scopes: Vec::new(),
         ordinary_function_formals: Vec::new(),
         call_argument_name_candidates,
         function_value_heads: Vec::new(),

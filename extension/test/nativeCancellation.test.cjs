@@ -118,7 +118,8 @@ test('explicit indexing remains available while cold background discovery is pen
   const input = await fixture(t);
   const editor = await createEditor(input.workspace, binary);
   t.after(() => editor.dispose());
-  const document = await editor.open('Shared.fs');
+  const document = await editor.open('F0000.fs');
+  const targetUri = document.uri.toString().replace('F0000.fs', 'Shared.fs');
   const position = editor.position(document, 1, 'target');
   const definition = () => editor.providers.definition.provideDefinition(document, position, editor.uncancelled);
   assert.equal(await definition(), undefined);
@@ -129,7 +130,7 @@ test('explicit indexing remains available while cold background discovery is pen
   assert.match(initial.reason, /foreground work limit; background discovery\/indexing is in progress; retry navigation|Background project membership is provisional/);
   if (initial.candidates?.length) {
     assert.equal(initial.candidateCompleteness, 'incomplete');
-    assert.ok(initial.candidates.some(candidate => candidate.uri === document.uri.toString()
+    assert.ok(initial.candidates.some(candidate => candidate.uri === targetUri
       && candidate.range.start.line === 1 && candidate.range.start.character === 4
       && candidate.range.end.line === 1 && candidate.range.end.character === 10), 'Incomplete union must retain Shared.target');
   }
@@ -140,7 +141,7 @@ test('explicit indexing remains available while cold background discovery is pen
   await editor.executeCommand('fsharpNavigator.indexWorkspace');
   const indexedDefinition = await definition();
   assert.equal(indexedDefinition?.length, 1, JSON.stringify(editor.api.lastResult));
-  assert.equal(indexedDefinition[0].uri.toString(), document.uri.toString());
+  assert.equal(indexedDefinition[0].uri.toString(), targetUri);
   assert.deepEqual([indexedDefinition[0].range.start.line, indexedDefinition[0].range.start.character, indexedDefinition[0].range.end.line, indexedDefinition[0].range.end.character], [1, 4, 1, 10]);
   const stats = (await editor.api.stats())[0];
   assert.equal(stats.indexFileCount, dependencyCount + 1);

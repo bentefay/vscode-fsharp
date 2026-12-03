@@ -7,6 +7,20 @@ use std::{collections::BTreeMap, rc::Rc};
 struct Environment<'a> {
     types: BTreeMap<(String, usize), Node<'a>>,
     modules: BTreeMap<String, Rc<Environment<'a>>>,
+    values: BTreeMap<String, Node<'a>>,
+    module_heads: BTreeMap<String, Node<'a>>,
+    owners: BTreeMap<String, Rc<Environment<'a>>>,
+    fields: BTreeMap<String, Node<'a>>,
+    labels: BTreeMap<String, Rc<Environment<'a>>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Role {
+    Type,
+    Value,
+    Module,
+    Field,
+    RecordField,
 }
 
 fn ids<'a>(node: Node<'a>, source: &str) -> Option<Vec<String>> {
@@ -31,20 +45,161 @@ fn module<'a>(env: &Environment<'a>, path: &[String]) -> Option<Rc<Environment<'
     Some(result)
 }
 
-fn resolve<'a>(env: &Environment<'a>, path: &[String], arity: usize) -> Option<Node<'a>> {
+fn resolve<'a>(
+    env: &Environment<'a>,
+    path: &[String],
+    arity: usize,
+    role: Role,
+) -> Option<Node<'a>> {
+    if role == Role::RecordField {
+        let owner = env.labels.get(path.get(1)?)?;
+        if path[1..]
+            .iter()
+            .any(|label| !owner.fields.contains_key(label))
+        {
+            return None;
+        }
+        return owner.fields.get(&path[0]).copied();
+    }
     let name = path.last()?.clone();
     if path.len() == 1 {
-        return env.types.get(&(name, arity)).copied();
+        return match role {
+            Role::Type => env.types.get(&(name, arity)).copied(),
+            Role::Value => env.values.get(&name).copied(),
+            Role::Module => env.module_heads.get(&name).copied(),
+            Role::Field => env.fields.get(&name).copied(),
+            Role::RecordField => unreachable!(),
+        };
     }
     // Nested types take precedence over module paths. Their resolution is not
     // covered by this route; a known competing type must withhold the proof.
-    if env.types.keys().any(|(name, _)| name == &path[0]) {
+    if role == Role::Type && env.types.keys().any(|(name, _)| name == &path[0]) {
         return None;
     }
-    module(env, &path[..path.len() - 1])?
-        .types
-        .get(&(name, arity))
-        .copied()
+    if role != Role::Type && env.values.contains_key(&path[0]) {
+        return None;
+    }
+    if role == Role::Field {
+        let container = if path.len() == 2 {
+            Rc::new(env.clone())
+        } else {
+            module(env, &path[..path.len() - 2])?
+        };
+        return container
+            .owners
+            .get(&path[path.len() - 2])?
+            .fields
+            .get(&name)
+            .copied();
+    }
+    let owner = module(env, &path[..path.len() - 1]).or_else(|| {
+        (path.len() == 2)
+            .then(|| env.owners.get(&path[0]).cloned())
+            .flatten()
+    })?;
+    resolve(&owner, &path[path.len() - 1..], arity, role)
+}
+
+fn value_use(selected: Node<'_>, source: &str) -> Option<(Vec<String>, Role)> {
+    let mut parent = selected.parent()?;
+    if !matches!(parent.kind(), "long_identifier" | "long_identifier_or_op") {
+        return None;
+    }
+    while let Some(outer) = parent
+        .parent()
+        .filter(|n| matches!(n.kind(), "long_identifier" | "long_identifier_or_op"))
+    {
+        parent = outer;
+    }
+    fn flatten<'a>(node: Node<'a>, result: &mut Vec<Node<'a>>) -> Option<()> {
+        match node.kind() {
+            "identifier" => result.push(node),
+            "long_identifier" | "long_identifier_or_op" => {
+                for child in children(node) {
+                    flatten(child, result)?;
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+    let mut parts = Vec::new();
+    flatten(parent, &mut parts)?;
+    let end = parts.iter().position(|n| n.id() == selected.id())?;
+    let mut role = if end + 1 < parts.len() {
+        Role::Module
+    } else {
+        Role::Value
+    };
+    parts.truncate(end + 1);
+    let path = parts
+        .iter()
+        .map(|n| raw(*n, source).to_owned())
+        .collect::<Vec<_>>();
+    // Types, labels and binders are separate namespaces. Only expression names
+    // and constructor heads in patterns enter the value lookup here.
+    let owner = parent.parent()?;
+    if owner.kind() == "import_decl" {
+        if token(owner, "type") {
+            return None;
+        }
+        role = Role::Module;
+    }
+    if owner.kind() == "field_initializer"
+        && owner
+            .child_by_field_name("field")
+            .is_some_and(|n| n.id() == parent.id())
+    {
+        if path.len() < 2 {
+            let fields = owner.parent()?;
+            let literal = fields.parent()?;
+            let definition = literal.parent()?;
+            // Only an unannotated direct let/function result lacks an expected
+            // record type from an argument, update, outer field or annotation.
+            if fields.kind() != "field_initializers"
+                || literal.kind() != "brace_expression"
+                || definition.kind() != "function_or_value_defn"
+                || definition
+                    .child_by_field_name("body")
+                    .is_none_or(|n| n.id() != literal.id())
+                || children(definition).len() != 2
+            {
+                return None;
+            }
+            let head = children(definition)[0];
+            if head.kind() == "value_declaration_left"
+                && children(head).iter().any(|n| n.kind() == "typed_pattern")
+            {
+                return None;
+            }
+            let mut names = vec![path[0].clone()];
+            let mut unique = std::collections::BTreeSet::new();
+            for field in children(fields) {
+                let name = ids(field.child_by_field_name("field")?, source)?;
+                if name.len() != 1 || !unique.insert(name[0].clone()) {
+                    return None;
+                }
+                names.push(name[0].clone());
+            }
+            return Some((names, Role::RecordField));
+        }
+        role = Role::Field;
+    }
+    if matches!(
+        owner.kind(),
+        "simple_type"
+            | "generic_type"
+            | "postfix_type"
+            | "type_name"
+            | "field_pattern"
+            | "module_abbrev"
+    ) {
+        return None;
+    }
+    if owner.kind() == "identifier_pattern" && path.len() == 1 && ordinary_name(&path[0]) {
+        return None;
+    }
+    Some((path, role))
 }
 
 fn nominal_use(selected: Node<'_>, source: &str) -> Option<(Vec<String>, usize)> {
@@ -117,6 +272,56 @@ fn type_head<'a>(node: Node<'a>, source: &str) -> Option<(String, usize, Node<'a
     Some((parts[0].clone(), arity, target, public))
 }
 
+fn lexical_root_clear(selected: Node<'_>, target: Node<'_>, work: &mut Work<'_, '_>) -> bool {
+    let started = Instant::now();
+    let parsed = crate::treesitter::parse_document(work.source);
+    work.metrics.parsed_bytes += work.source.len();
+    work.metrics.parse_elapsed_micros += started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+    work.metrics.visited_nodes += parsed.tokens.len();
+    if !work.step(0) {
+        return false;
+    }
+    let Some(mut root) = parsed
+        .tokens
+        .iter()
+        .position(|t| t.start == selected.start_byte())
+    else {
+        return false;
+    };
+    while root >= 2 && parsed.tokens[root - 1].text == "." && parsed.tokens[root - 2].ident {
+        root -= 2;
+    }
+    let usage = &parsed.tokens[root];
+    let nominal_case = target
+        .parent()
+        .is_some_and(|n| n.kind() == "union_type_case");
+    if parsed.uncertain.iter().any(|span| {
+        span.start <= usage.start
+            && usage.start < span.end
+            && span.name.as_ref().is_none_or(|name| name == &usage.text)
+            && !(span.reason == "Computation-expression binding requires builder scope analysis"
+                && parsed
+                    .lexical_computation_scopes
+                    .contains(&[span.start, span.end]))
+            && !(nominal_case
+                && span.reason == "Uppercase pattern requires constructor/literal lookup"
+                && span.start == usage.start)
+            && !(nominal_case
+                && span.reason == "Active pattern declaration requires scoped pattern resolution"
+                && span.start < target.start_byte())
+    }) {
+        return false;
+    }
+    if parsed.potential_bindings.iter().any(|d| {
+        d.name == usage.text && d.visible_start <= usage.start && usage.start < d.scope_end
+    }) {
+        return false;
+    }
+    parsed
+        .local_binding(root)
+        .is_none_or(|d| d.top_level && parsed.tokens[d.token].start == target.start_byte())
+}
+
 // Walk declarations in source order. Unknown opens invalidate the visible
 // tables, never fabricate absence of a matching external name. A subsequent
 // local declaration or a fully known local open establishes fresh evidence.
@@ -125,6 +330,7 @@ fn scope<'a>(
     selected: Node<'a>,
     path: &[String],
     arity: usize,
+    role: Role,
     inherited: Environment<'a>,
     work: &mut Work<'_, '_>,
     depth: usize,
@@ -134,7 +340,13 @@ fn scope<'a>(
     }
     let mut visible = inherited;
     let mut exported = Environment::default();
-    for item in children(node) {
+    for item in children(node).into_iter().flat_map(|item| {
+        if item.kind() == "declaration_expression" && item.child_by_field_name("in").is_none() {
+            children(item)
+        } else {
+            vec![item]
+        }
+    }) {
         if !work.step(depth + 1) {
             return None;
         }
@@ -142,6 +354,19 @@ fn scope<'a>(
             item.start_byte() <= selected.start_byte() && selected.end_byte() <= item.end_byte();
         if item.start_byte() > selected.start_byte() {
             break;
+        }
+        // A recovered declaration/import can introduce any name. Do not infer
+        // its exports or continue with an earlier environment across it. An
+        // unrelated function body cannot introduce names into this scope.
+        if item.is_error()
+            || item.is_missing()
+            || (item.has_error()
+                && !matches!(
+                    item.kind(),
+                    "function_or_value_defn" | "named_module" | "namespace" | "module_defn"
+                ))
+        {
+            return None;
         }
         match item.kind() {
             "named_module" | "namespace" => {
@@ -151,6 +376,7 @@ fn scope<'a>(
                         selected,
                         path,
                         arity,
+                        role,
                         Environment::default(),
                         work,
                         depth + 1,
@@ -171,6 +397,13 @@ fn scope<'a>(
                 let name = raw(head, work.source).to_owned();
                 if !self::name(&name) {
                     return None;
+                }
+                visible.module_heads.insert(name.clone(), head);
+                if !children(item)
+                    .iter()
+                    .any(|n| n.kind() == "access_modifier" && raw(*n, work.source) == "private")
+                {
+                    exported.module_heads.insert(name.clone(), head);
                 }
                 let body: Vec<_> = children(item)
                     .into_iter()
@@ -196,6 +429,7 @@ fn scope<'a>(
                         selected,
                         path,
                         arity,
+                        role,
                         visible.clone(),
                         work,
                         depth + 1,
@@ -228,6 +462,9 @@ fn scope<'a>(
                 }
             }
             "import_decl" => {
+                if contains {
+                    return Some((exported, resolve(&visible, path, arity, role)));
+                }
                 let target = if token(item, "type") {
                     None
                 } else {
@@ -240,27 +477,177 @@ fn scope<'a>(
                 if let Some(target) = target {
                     visible.types.extend(target.types.clone());
                     visible.modules.extend(target.modules.clone());
+                    visible.values.extend(target.values.clone());
+                    visible.module_heads.extend(target.module_heads.clone());
+                    visible.owners.extend(target.owners.clone());
+                    visible.labels.extend(target.labels.clone());
                 } else {
                     visible = Environment::default();
                 }
             }
             "type_definition" => {
-                for declaration in children(item) {
+                for declaration in children(item)
+                    .into_iter()
+                    .filter(|n| n.kind() != "attributes")
+                {
                     // Unsupported heads (notably escaped names) can shadow an
                     // ordinary spelling. Never retain an outer exact binding
                     // or export a misleadingly empty module in that case.
                     let (name, count, target, public) = type_head(declaration, work.source)?;
                     visible.types.insert((name.clone(), count), target);
                     if public {
-                        exported.types.insert((name, count), target);
+                        exported.types.insert((name.clone(), count), target);
+                    }
+                    let mut owner = Environment::default();
+                    if declaration.kind() == "record_type_defn" {
+                        for fields in children(declaration)
+                            .into_iter()
+                            .filter(|n| n.kind() == "record_fields")
+                        {
+                            for field in children(fields) {
+                                let Some(head) = children(field)
+                                    .into_iter()
+                                    .find(|n| n.kind() == "identifier")
+                                else {
+                                    return None;
+                                };
+                                owner.fields.insert(raw(head, work.source).into(), head);
+                            }
+                        }
+                    }
+                    if declaration.kind() == "union_type_defn" {
+                        for cases in children(declaration)
+                            .into_iter()
+                            .filter(|n| n.kind() == "union_type_cases")
+                        {
+                            // A bare singleton RHS can be an abbreviation. It
+                            // supplies no constructor identity without a bar or
+                            // payload, even if its spelling starts uppercase.
+                            if !token(cases, "|")
+                                && children(cases)
+                                    .iter()
+                                    .all(|case| children(*case).len() == 1)
+                            {
+                                continue;
+                            }
+                            for case in children(cases) {
+                                let Some(head) = children(case)
+                                    .into_iter()
+                                    .find(|n| n.kind() == "identifier")
+                                else {
+                                    return None;
+                                };
+                                owner.values.insert(raw(head, work.source).into(), head);
+                            }
+                        }
+                        // Attributes may request qualification or alter exported
+                        // names. Qualified owner lookup remains available only for
+                        // ordinary un-attributed declarations in this route.
+                        if !children(item).iter().any(|n| n.kind() == "attributes")
+                            && !children(declaration).iter().any(|n| {
+                                n.kind() == "attributes"
+                                    || (n.kind() == "type_name"
+                                        && children(*n).iter().any(|n| n.kind() == "attributes"))
+                            })
+                        {
+                            visible.values.extend(owner.values.clone());
+                            if public {
+                                exported.values.extend(owner.values.clone());
+                            }
+                        }
+                    }
+                    let owner = Rc::new(owner);
+                    let attributed = children(item).iter().any(|n| n.kind() == "attributes")
+                        || children(declaration).iter().any(|n| {
+                            n.kind() == "attributes"
+                                || (n.kind() == "type_name"
+                                    && children(*n).iter().any(|n| n.kind() == "attributes"))
+                        });
+                    if !attributed {
+                        for label in owner.fields.keys() {
+                            visible.labels.insert(label.clone(), owner.clone());
+                            if public {
+                                exported.labels.insert(label.clone(), owner.clone());
+                            }
+                        }
+                    }
+                    visible.owners.insert(name.clone(), owner.clone());
+                    if public {
+                        exported.owners.insert(name, owner);
                     }
                 }
                 if contains {
-                    return Some((exported, resolve(&visible, path, arity)));
+                    return Some((exported, resolve(&visible, path, arity, role)));
+                }
+            }
+            "function_or_value_defn" => {
+                let head = children(item).into_iter().find(|n| {
+                    matches!(
+                        n.kind(),
+                        "function_declaration_left" | "value_declaration_left"
+                    )
+                })?;
+                let target = if head.kind() == "function_declaration_left" {
+                    children(head)
+                        .into_iter()
+                        .find(|n| n.kind() == "identifier")
+                } else {
+                    children(head)
+                        .into_iter()
+                        .find_map(|n| pattern(n, work.source))
+                };
+                // Unknown heads can shadow a prior value. Do not export a
+                // seemingly empty module or retain a guessed earlier binding.
+                let Some(target) = target else {
+                    let active = children(head)
+                        .into_iter()
+                        .find(|n| n.kind() == "active_pattern");
+                    if let Some(active) = active.filter(|active| {
+                        children(*active).iter().all(|n| {
+                            n.kind() == "wildcard_active_pattern_op"
+                                || (n.kind() == "active_pattern_op_name"
+                                    && name(raw(*n, work.source)))
+                        })
+                    }) {
+                        // A recognizer body may be unsupported, but its explicit
+                        // case header cannot bind unrelated module values.
+                        for case in children(active) {
+                            visible.values.remove(raw(case, work.source));
+                            exported.values.remove(raw(case, work.source));
+                        }
+                    } else {
+                        visible.values.clear();
+                        exported.values.clear();
+                    }
+                    if contains {
+                        return None;
+                    }
+                    continue;
+                };
+                if contains {
+                    if role == Role::Type {
+                        return Some((exported, resolve(&visible, path, arity, role)));
+                    }
+                    let target = resolve(&visible, path, arity, role)?;
+                    if !lexical_root_clear(selected, target, work) {
+                        return None;
+                    }
+                    return Some((exported, Some(target)));
+                }
+                visible
+                    .values
+                    .insert(raw(target, work.source).into(), target);
+                if !children(head)
+                    .iter()
+                    .any(|n| n.kind() == "access_modifier" && raw(*n, work.source) == "private")
+                {
+                    exported
+                        .values
+                        .insert(raw(target, work.source).into(), target);
                 }
             }
             "compiler_directive_decl" => return None,
-            _ if contains => return Some((exported, resolve(&visible, path, arity))),
+            _ if contains => return Some((exported, resolve(&visible, path, arity, role))),
             _ => {}
         }
     }
@@ -278,12 +665,18 @@ pub(super) fn definition<'a>(
     selected: Node<'a>,
     work: &mut Work<'_, '_>,
 ) -> Option<Node<'a>> {
-    let (path, arity) = nominal_use(selected, work.source)?;
+    let (path, arity, role) = if let Some((path, arity)) = nominal_use(selected, work.source) {
+        (path, arity, Role::Type)
+    } else {
+        let (path, role) = value_use(selected, work.source)?;
+        (path, 0, role)
+    };
     scope(
         root,
         selected,
         &path,
         arity,
+        role,
         Environment::default(),
         work,
         0,
@@ -366,6 +759,51 @@ mod tests {
             "module M\nmodule First =\n    type Id = int\nmodule Second =\n    type «Id» = string\nopen First\nopen Second\nlet f (x:§Id) = x\n",
             "module M\ntype Id = int\nmodule Inner =\n    type «Id» = string\n    let f (x:§Id) = x\n",
         ] { check(source, true); }
+    }
+
+    #[test]
+    fn document_nominal_value_scope_matrix() {
+        for source in [
+            "module M\ntype State = | «Ready» | Waiting\nlet state = §Ready\n",
+            "module M\nmodule Helpers =\n    let «build» value = value\nlet run value = Helpers.§build value\n",
+            "module M\nmodule «Helpers» =\n    let build value = value\nlet run value = §Helpers.build value\n",
+            "module M\ntype Helpers = { Value:int }\nmodule Helpers =\n    let «build» value = value\nlet run value = Helpers.§build value\n",
+            "module M\nmodule Types =\n    type State = | «Ready» | Waiting\nopen Types\nlet state = §Ready\n",
+        ] { check(source,true); }
+        for source in [
+            "module M\nmodule Helpers =\n    let «build» value = value\nlet run Helpers = Helpers.§build\n",
+            "module M\nmodule Helpers =\n    let «build» value = value\nopen External\nlet run value = Helpers.§build value\n",
+            "module M\nmodule Helpers =\n    let private «build» value = value\nlet run value = Helpers.§build value\n",
+            "module M\nlet «field» = 1\nlet record = { §field = 2 }\n",
+            "module M\ntype State = | «Ready» | Waiting\nlet run Ready = §Ready\n",
+        ] { check(source,false); }
+    }
+
+    #[test]
+    fn document_qualified_record_field_definition() {
+        check(
+            "module M\ntype Item = { «Value»:int }\nlet item = { Item.§Value = 1 }\n",
+            true,
+        );
+    }
+
+    #[test]
+    fn document_record_literal_has_a_source_ordered_label_owner() {
+        check("module M\nopen External\ntype Item = { «Value»:int; Count:int }\nmodule Item =\n    let build value count = { §Value=value; Count=count }\n",true);
+        check("module M\ntype First = { Value:int }\ntype Second = { «Value»:int }\nlet build value = { §Value=value }\n",true);
+        check("module M\ntype First = { «Value»:int }\ntype Second = { Value:int }\nlet build value : First = { §Value=value }\n",false);
+    }
+
+    #[test]
+    fn document_type_attributes_preserve_the_enclosing_module_table() {
+        check("module M\nmodule «Types» =\n    [<RequireQualifiedAccess>]\n    type State = | Ready | Waiting\nopen §Types\n",true);
+        check("module M\nmodule Types =\n    [<RequireQualifiedAccess>]\n    type State = | Ready | Waiting\n    type «Item» = { Value:int }\nopen Types\nlet useItem (item:§Item) = item\n",true);
+    }
+
+    #[test]
+    fn document_active_pattern_headers_only_shadow_their_declared_names() {
+        check("module M\ntype State = | «Ready» | Waiting\nlet (|Observed|_|) state = Some state\nlet read state =\n    match state with\n    | §Ready -> 1\n    | _ -> 0\n",true);
+        check("module M\ntype State = | «Ready» | Waiting\nlet (|Ready|_|) state = Some state\nlet read state =\n    match state with\n    | §Ready value -> 1\n    | _ -> 0\n",false);
     }
 
     #[test]

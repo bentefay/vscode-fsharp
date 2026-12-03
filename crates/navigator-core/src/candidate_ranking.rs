@@ -78,6 +78,16 @@ impl UseEvidence {
         self.physical_conditional
     }
 
+    /// A bounded path-priority hint only. An annotation/qualifier spelling can
+    /// select useful source files before the candidate path cap, never exactness.
+    pub fn owner_spelling(&self) -> Option<&str> {
+        self.annotation
+            .as_deref()
+            .or(self.qualifier.as_deref())?
+            .rsplit('.')
+            .next()
+    }
+
     pub fn rank(
         &self,
         parsed: &ParsedFile,
@@ -119,7 +129,8 @@ impl UseEvidence {
             }
         }
         if (self.type_position || self.alias_rhs)
-            && (parsed.type_aliases.iter().any(|alias| alias.token == token)
+            && (parsed.nominal_declarations.contains(&token)
+                || parsed.type_aliases.iter().any(|alias| alias.token == token)
                 || parsed.record_types.iter().any(|owner| owner.token == token))
         {
             evidence(

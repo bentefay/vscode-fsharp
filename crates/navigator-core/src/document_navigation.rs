@@ -4,6 +4,9 @@ use crate::{
     local_lexical::{self, Operation, Position, Snapshot},
     project, Overlay,
 };
+
+#[path = "document_bindings.rs"]
+mod document_bindings;
 use anyhow::Result;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -365,14 +368,32 @@ impl DocumentNavigation {
             Operation::Definition
         };
         let mut metrics = local_lexical::Metrics::default();
-        let answer =
-            local_lexical::query_with_metrics(snapshot, at, operation, token, &mut metrics);
+        let mut answer =
+            local_lexical::query_with_metrics(snapshot, at, operation, token, &mut metrics)?;
+        if answer.is_none() && metrics.outcome == Some("unsupported") {
+            let started = std::time::Instant::now();
+            answer = document_bindings::query_with_metrics(
+                snapshot,
+                at,
+                operation,
+                token,
+                &mut metrics,
+            )?;
+            // Shared extraction currently performs a separate transient parse;
+            // account for it explicitly rather than hiding fallback work.
+            let elapsed = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            metrics.parse_elapsed_micros += elapsed;
+            metrics.elapsed_micros += elapsed;
+            if answer.is_some() {
+                metrics.outcome = Some("exact");
+            }
+        }
         self.parsed_bytes += metrics.parsed_bytes as u64;
         self.visited_nodes += metrics.visited_nodes as u64;
         self.parse_micros += metrics.parse_elapsed_micros;
         self.proof_micros += metrics.elapsed_micros;
         self.record_attempt(overlay, at, references, &metrics);
-        let Some(answer) = answer? else {
+        let Some(answer) = answer else {
             return Ok(None);
         };
         let has_locations = !answer.locations.is_empty();
@@ -424,6 +445,29 @@ mod tests {
     use crate::Workspace;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn document_record_parameter_definition_uses_shared_scope() {
+        let mut navigation = DocumentNavigation::default();
+        let source = overlay("module M\nlet build value = { Value = value }\n".into());
+        let result = navigation
+            .query(
+                &source,
+                Position {
+                    line: 1,
+                    character: 28,
+                },
+                false,
+                false,
+                &CancellationToken::new(),
+            )
+            .unwrap()
+            .expect("record RHS parameter");
+        assert_eq!(
+            result["locations"],
+            json!([{"uri":"file:///Main.fs","range":{"start":{"line":1,"character":10},"end":{"line":1,"character":15}}}])
+        );
+    }
 
     fn key(line: u32) -> Key {
         Key {

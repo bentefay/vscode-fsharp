@@ -1,0 +1,54 @@
+# Source document navigation
+
+Acknowledged document navigation can establish a source binding without an
+evaluated project. It does not turn a discovered project into a certified
+compilation or infer a public reference domain from a successful definition.
+
+The native route has two cooperating components. `document_types.rs` walks
+declarations and opens in source order, retaining separate type, value, module,
+record-label and owner tables. Unknown opens invalidate visibility. Module
+declaration-expression wrappers and attributed type declarations retain their
+proper enclosing scope. Local union cases, companion-module functions and
+qualified record labels use declaration identity, not spelling uniqueness.
+The shared syntax summary supplies lexical shadowing and uncertainty facts.
+
+`document_bindings.rs` uses that same native summary for parameters, local lets,
+patterns and captures. Record member definitions require an explicit annotation
+whose nominal declaration resolves in the same document. An unannotated direct
+record result may use the source-ordered label environment; contextual record
+arguments, record updates and annotated results do not use that rule.
+Sequential `let!` and `use!` binders have an explicit continuation certificate.
+Their general builder/type-inference uncertainty remains intact. Parallel CE
+groups do not receive this certificate.
+
+References require an independently closed lexical domain. Public function
+formals can correspond to signature slots; ordinary same-file occurrence counts
+do not certify them. Public values, types, union cases and fields retain their
+project/reference-domain requirements. Definitions never seed complete sets
+unless the existing single-use proof independently permits it.
+
+Document parsing measures operation growth from its current process baseline.
+Unrelated index residency must not permanently disable new document queries.
+Source size, parse time, traversal work, cancellation, answer expansion and cache
+bounds remain separate guards. This is not a hard process RSS limit. Small raw
+candidate sources use the same baseline-independent parsing discipline, and
+remain explicitly incomplete.
+
+Provisional project contexts retain the existing exactness guard. Candidate
+inventory now includes nominal declaration heads as well as fields and values.
+Explicit owner spelling can prioritize a bounded source path search before its
+cap; it cannot promote a candidate to exactness. SDK/package imports, effective
+compilation membership, conditional sources, external AutoOpen exports and
+public reference closure still require additional contextual evidence.
+
+Regression tests cover authored ranges, complete lexical sets, shadowing,
+source-order overrides, records, sequential computations, provisional candidate
+recall and acknowledged dirty/restart behavior. Candidate-only tests explicitly
+use the unversioned contextual route so improvements in the independent document
+route do not remove coverage of incomplete suggestions. Engine and adapter
+checks do not establish keyboard, picker or references-panel behavior; the
+packaged editor gate remains separate.
+
+The large-source investigation found clean parser trees in all five inspected
+files. Whole-file syntax-error isolation therefore was not deployed as a fix;
+recovered documents continue to be refused by the narrow document parser.

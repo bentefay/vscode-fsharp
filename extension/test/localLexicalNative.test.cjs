@@ -163,23 +163,23 @@ for (const [name, source, token] of [
   });
 }
 
-for (const [name, source, cursor] of [
+for (const [name, source, cursor, exact] of [
   ['escaped type shadows outer', 'module M\ntype Id = int\nmodule Inner =\n    type ``Id`` = string\n    let f (x:Id) = x\n', { line: 4, character: 13 }],
   ['escaped type from open shadows outer', 'module M\ntype Id = int\nmodule Inner =\n    type ``Id`` = string\nopen Inner\nlet f (x:Id) = x\n', { line: 5, character: 9 }],
-  ['inline arm shadows formal', 'module M\nlet f value = match 1 with | x -> value | value -> value\n', { line: 1, character: 51 }],
+  ['inline arm shadows formal', 'module M\nlet f value = match 1 with | x -> value | value -> value\n', { line: 1, character: 51 }, [[1, 42, 1, 47]]],
 ]) {
   test(`${name}: cannot produce a false exact outer definition`, async t => {
     const editor = await setup(t, source);
     const document = await editor.open('Main.fs');
-    assert.equal(await editor.providers.definition.provideDefinition(document, cursor, editor.uncancelled), undefined);
-    assert.notEqual(editor.api.lastResult?.source, 'local-lexical');
+    const answer = await editor.providers.definition.provideDefinition(document, cursor, editor.uncancelled);
+    if (exact) { assert.deepEqual(ranges(answer), exact); proof(editor, document); }
+    else { assert.equal(answer, undefined); assert.notEqual(editor.api.lastResult?.source, 'local-lexical'); }
   });
 }
 
 for (const [name, source, declaration, cursor] of [
   ['public single-use parameter', 'module M\nlet f value=value\n', [1, 6, 1, 11], { line: 1, character: 12 }],
   ['exported single-use lambda', 'module M\nlet f=fun value -> value\n', [1, 10, 1, 15], { line: 1, character: 19 }],
-  ['selected match path', 'module M\nlet f = call(fun value -> match 1 with | _ -> value)\n', [1, 17, 1, 22], { line: 1, character: 46 }],
 ]) {
   test(`${name}: definition cache never manufactures complete references`, async t => {
     const editor = await setup(t, source);
@@ -239,3 +239,30 @@ test('foreign dirty refusal admits only current document definitions through the
   const [stats] = await editor.api.stats();
   for (const key of ['compilerLaunches', 'helperStarts', 'decompilerStarts']) assert.equal(stats[key], 0);
 });
+
+for (const [name, source, cursor, declaration, uses] of [
+  ['record parameter', 'module M\nlet build value = { Value = value }\n', {line:1,character:28}, [1,10,1,15], null],
+  ['typed field owner', 'module M\ntype Item = { Value:int }\nlet read (item:Item) = item.Value\n', {line:2,character:28}, [1,14,1,19], null],
+  ['sequential computation binder', 'module M\nlet result = maybe {\n    let! value = fetch()\n    return value\n}\n', {line:3,character:11}, [2,9,2,14], [[3,11,3,16]]],
+  ['callback match body', 'module M\nlet f = call(fun value -> match 1 with | _ -> value)\n', {line:1,character:46}, [1,17,1,22], [[1,46,1,51]]],
+]) {
+  test(name + ' keeps current definition and independently closed references through dirty/restart', async t => {
+    const editor = await setup(t, source);
+    const document = await editor.open('Main.fs');
+    for (const phase of ['fresh', 'dirty', 'restart']) {
+      if (phase === 'dirty') editor.edit(document, '// shifted\n' + source);
+      if (phase === 'restart') editor.api.restart();
+      const shift = phase === 'fresh' ? 0 : 1;
+      const moved = r => [r[0]+shift,r[1],r[2]+shift,r[3]];
+      const at = {...cursor,line:cursor.line+shift};
+      assert.deepEqual(ranges(await editor.providers.definition.provideDefinition(document,at,editor.uncancelled)),[moved(declaration)]);
+      proof(editor,document);
+      if (uses) for (const includeDeclaration of [true,false]) {
+        const expected = (includeDeclaration ? [declaration,...uses] : uses).map(moved);
+        assert.deepEqual(ranges(await editor.providers.references.provideReferences(document,at,{includeDeclaration},editor.uncancelled)),expected);
+        proof(editor,document);
+      }
+      await assertNoProjectWork(editor);
+    }
+  });
+}

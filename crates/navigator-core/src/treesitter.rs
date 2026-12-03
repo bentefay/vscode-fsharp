@@ -239,10 +239,22 @@ pub fn parse_signature(source: &str) -> ParsedFile {
     parse_impl(source, true)
 }
 
-fn parse_impl(source: &str, signature: bool) -> ParsedFile {
-    parse_impl_with_projection(source, signature, true)
+/// Acknowledged document queries must not lose availability because unrelated
+/// workspace indexing raised the process baseline. Keep operation growth/time
+/// guards; the caller separately bounds source bytes and retained answers.
+pub(crate) fn parse_document(source: &str) -> ParsedFile {
+    parse_impl_with_projection(source, false, false, true)
 }
-fn parse_impl_with_projection(source: &str, signature: bool, allow_projection: bool) -> ParsedFile {
+
+fn parse_impl(source: &str, signature: bool) -> ParsedFile {
+    parse_impl_with_projection(source, signature, true, false)
+}
+fn parse_impl_with_projection(
+    source: &str,
+    signature: bool,
+    allow_projection: bool,
+    document: bool,
+) -> ParsedFile {
     let mut parser = Parser::new();
     let language = if signature {
         tree_sitter_fsharp::LANGUAGE_SIGNATURE
@@ -293,7 +305,7 @@ fn parse_impl_with_projection(source: &str, signature: bool, allow_projection: b
             return ControlFlow::Break(());
         }
         if let Some(rss) = rss_bytes() {
-            if rss > max_rss
+            if (!document && rss > max_rss)
                 || initial_rss.is_some_and(|initial| rss.saturating_sub(initial) > max_growth)
             {
                 exhausted = Some("Syntax parse exceeded its resident-memory budget");
@@ -469,10 +481,12 @@ fn parse_impl_with_projection(source: &str, signature: bool, allow_projection: b
         uncertain: Vec::new(),
         modules: Vec::new(),
         owned_types: Vec::new(),
+        nominal_declarations: Vec::new(),
         auto_opens: Vec::new(),
         attributes: Vec::new(),
         non_value_tokens: Vec::new(),
         signature_independent_formals: Vec::new(),
+        lexical_computation_scopes: Vec::new(),
         ordinary_function_formals: Vec::new(),
         call_argument_name_candidates: Vec::new(),
         function_value_heads: Vec::new(),
@@ -635,6 +649,8 @@ fn rss_bytes() -> Option<u64> {
 }
 fn unavailable(source: &str, reason: &str) -> ParsedFile {
     ParsedFile {
+        nominal_declarations: Vec::new(),
+        lexical_computation_scopes: Vec::new(),
         partial_pattern_definitions: Vec::new(),
         partial_pattern_heads: Vec::new(),
         partial_pattern_barriers: Vec::new(),
@@ -1338,7 +1354,10 @@ impl Extractor<'_> {
                 node,
                 node.end_byte(),
                 ctx.end,
-                ctx.depth + 1,
+                // Constructor parameters and class-local lets share the class
+                // scope. A later let shadows the parameter after its RHS;
+                // artificially deep parameters would win in every member.
+                ctx.depth,
                 "parameter",
                 false,
             ),
@@ -1956,6 +1975,43 @@ impl Extractor<'_> {
             return;
         };
         let prefix = &self.source[node.start_byte()..first_body.start_byte()];
+        // A sequential let!/use! introduces an ordinary lexical binder in its
+        // explicit continuation, independently of the builder's Bind overload.
+        // Parallel and! groups and recovered/missing continuations need a
+        // different scope rule and retain uncertainty.
+        let sequential_computation = (prefix.trim_start().starts_with("let! ")
+            || prefix.trim_start().starts_with("use! "))
+            && !node.has_error()
+            && lefts.len() == 1
+            && lefts[0].kind() == "value_declaration_left"
+            && node.parent().is_some_and(|parent| {
+                parent.kind() == "declaration_expression"
+                    && parent.child_by_field_name("in").is_some()
+                    && !raw(parent, self.source).contains("and!")
+            })
+            && {
+                let mut parent = node.parent();
+                let mut in_computation = false;
+                while let Some(n) = parent {
+                    if n.kind() == "ce_expression" {
+                        in_computation = true;
+                        break;
+                    }
+                    if matches!(
+                        n.kind(),
+                        "named_module" | "module_defn" | "namespace" | "file"
+                    ) {
+                        break;
+                    }
+                    parent = n.parent();
+                }
+                in_computation
+            };
+        if sequential_computation {
+            self.parsed
+                .lexical_computation_scopes
+                .push([node.start_byte(), ctx.end]);
+        }
         if prefix.contains("let!") || prefix.contains("use!") || prefix.contains("and!") {
             self.uncertain(
                 node.start_byte(),
@@ -2998,6 +3054,7 @@ impl Extractor<'_> {
                     .and_then(type_declaration_name)
                     .and_then(|n| self.token(n))
                 {
+                    self.parsed.nominal_declarations.push(token);
                     self.extract_applied_attributes(
                         node,
                         &self.nominal_owner(token),
@@ -7586,7 +7643,7 @@ type Factory =
             "0;".repeat(1024)
         );
         let projected = parse(&source);
-        let original = parse_impl_with_projection(&source, false, false);
+        let original = parse_impl_with_projection(&source, false, false, false);
         assert_eq!(projected.literal_islands.len(), 1);
         assert_eq!(projected.literal_islands[0].element_count, 1025);
         assert_eq!(

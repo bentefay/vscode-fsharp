@@ -1,0 +1,488 @@
+//! Document-only proofs from the shared native syntax summary. This deliberately
+//! uses the same declaration and uncertainty inventory as indexed resolution.
+//! Definition identity and reference-domain closure are separate obligations.
+use crate::{
+    cancellation::CancellationToken,
+    local_lexical::{
+        LocalAnswer, Location, Metrics, Operation, Position, Range, Snapshot, PARSER_FINGERPRINT,
+        PROOF_VERSION,
+    },
+    syntax::{Declaration, ParsedFile, TypeSource},
+};
+
+fn binding(parsed: &ParsedFile, token: usize) -> Option<&Declaration> {
+    let declaration = parsed.local_binding(token)?;
+    // Module values can be replaced by a later open, nominal constructor or
+    // pattern binding. Locals have precedence over the imported environment.
+    if declaration.top_level
+        && declaration.token != token
+        && !parsed.uncontested_application_binding(token, declaration)
+    {
+        return None;
+    }
+    Some(declaration)
+}
+
+fn record_member_target(
+    snapshot: Snapshot<'_>,
+    parsed: &ParsedFile,
+    token: usize,
+    cancellation: &CancellationToken,
+    metrics: &mut Metrics,
+) -> anyhow::Result<Option<usize>> {
+    if !parsed.binding_supported(token) {
+        return Ok(None);
+    }
+    let Some(member) = parsed.member_accesses.iter().find(|m| m.token == token) else {
+        return Ok(None);
+    };
+    let mut fact = member.source.as_ref();
+    if fact.is_none() {
+        let Some(receiver) = binding(parsed, member.receiver) else {
+            return Ok(None);
+        };
+        fact = parsed
+            .binding_types
+            .iter()
+            .find(|f| f.binding == receiver.token)
+            .map(|f| &f.source);
+    }
+    for _ in 0..16 {
+        cancellation.check()?;
+        match fact {
+            Some(TypeSource::Alias { token }) => {
+                let Some(receiver) = binding(parsed, *token) else {
+                    return Ok(None);
+                };
+                fact = parsed
+                    .binding_types
+                    .iter()
+                    .find(|f| f.binding == receiver.token)
+                    .map(|f| &f.source);
+            }
+            Some(TypeSource::Named {
+                token: type_token, ..
+            }) => {
+                let t = &parsed.tokens[*type_token];
+                let mut nominal_metrics = Metrics::default();
+                let answer = crate::local_lexical::query_with_metrics(
+                    snapshot,
+                    Position {
+                        line: t.line,
+                        character: t.column,
+                    },
+                    Operation::Definition,
+                    cancellation,
+                    &mut nominal_metrics,
+                )?;
+                metrics.parsed_bytes += nominal_metrics.parsed_bytes;
+                metrics.visited_nodes += nominal_metrics.visited_nodes;
+                let Some(answer) = answer else {
+                    return Ok(None);
+                };
+                let Some(record) = parsed.record_types.iter().find(|r| {
+                    let t = &parsed.tokens[r.token];
+                    r.kind == "record"
+                        && t.line == answer.declaration.start.line
+                        && t.column == answer.declaration.start.character
+                        && t.end_column == answer.declaration.end.character
+                }) else {
+                    return Ok(None);
+                };
+                return Ok(record
+                    .fields
+                    .iter()
+                    .find(|f| f.kind == "field" && f.name == parsed.tokens[token].text)
+                    .map(|f| f.token));
+            }
+            _ => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn query_with_metrics(
+    snapshot: Snapshot<'_>,
+    at: Position,
+    operation: Operation,
+    cancellation: &CancellationToken,
+    metrics: &mut Metrics,
+) -> anyhow::Result<Option<LocalAnswer>> {
+    cancellation.check()?;
+    if snapshot.source.len() > 256 * 1024
+        || snapshot
+            .source
+            .lines()
+            .any(|l| l.trim_start().starts_with('#'))
+    {
+        return Ok(None);
+    }
+    let mut parsed = crate::treesitter::parse_document(snapshot.source);
+    metrics.parsed_bytes += snapshot.source.len();
+    metrics.visited_nodes += parsed.tokens.len();
+    cancellation.check()?;
+    let Some(token) = parsed.token_at(at.line, at.character) else {
+        return Ok(None);
+    };
+    let member = if operation == Operation::Definition {
+        record_member_target(snapshot, &parsed, token, cancellation, metrics)?
+    } else {
+        None
+    };
+    parsed.uncertain.retain(|span| {
+        !(span.reason == "Computation-expression binding requires builder scope analysis"
+            && parsed
+                .lexical_computation_scopes
+                .contains(&[span.start, span.end]))
+    });
+    let member_declaration;
+    let declaration = if let Some(target) = member {
+        member_declaration = Declaration {
+            name: parsed.tokens[target].text.clone(),
+            token: target,
+            kind: "field".into(),
+            visible_start: 0,
+            scope_end: snapshot.source.len(),
+            depth: 0,
+            top_level: true,
+            accessibility: "public".into(),
+        };
+        &member_declaration
+    } else if let Some(declaration) = binding(&parsed, token) {
+        declaration
+    } else {
+        return Ok(None);
+    };
+    let target = declaration.token;
+    let tokens = match operation {
+        Operation::Definition => vec![target],
+        Operation::References {
+            include_declaration,
+        } => {
+            if declaration.top_level
+                || !parsed.references_supported(declaration)
+                || (declaration.kind == "parameter"
+                    && !parsed.signature_independent_formals.contains(&target))
+            {
+                return Ok(None);
+            }
+            let mut result = Vec::new();
+            for (i, candidate) in parsed.tokens.iter().enumerate() {
+                cancellation.check()?;
+                if candidate.text != declaration.name
+                    || candidate.start >= declaration.scope_end
+                    || (candidate.start < declaration.visible_start && i != target)
+                {
+                    continue;
+                }
+                // The left side of an unproven named argument can also be an
+                // equality operand. Neither silently omit nor guess its role.
+                if parsed.possible_named_argument(i) {
+                    return Ok(None);
+                }
+                if binding(&parsed, i).is_some_and(|d| d.token == target)
+                    && (include_declaration || i != target)
+                {
+                    result.push(i);
+                }
+            }
+            result
+        }
+    };
+    if tokens.len() > 4096 || tokens.len().saturating_mul(snapshot.uri.len()) > 4 * 1024 * 1024 {
+        return Ok(None);
+    }
+    let range = |i: usize| {
+        let t = &parsed.tokens[i];
+        Range {
+            start: Position {
+                line: t.line,
+                character: t.column,
+            },
+            end: Position {
+                line: t.line,
+                character: t.end_column,
+            },
+        }
+    };
+    Ok(Some(LocalAnswer {
+        locations: tokens
+            .into_iter()
+            .map(|i| Location {
+                uri: snapshot.uri.into(),
+                range: range(i),
+            })
+            .collect(),
+        declaration: range(target),
+        sole_use: None,
+        body_start: declaration.visible_start,
+        body_end: declaration.scope_end,
+        document_version: snapshot.version,
+        source_hash: snapshot.source_hash.into(),
+        proof_version: PROOF_VERSION,
+        parser_fingerprint: PARSER_FINGERPRINT,
+        source_bytes: snapshot.source.len(),
+        visited_nodes: parsed.tokens.len(),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn query(
+        snapshot: Snapshot<'_>,
+        at: Position,
+        operation: Operation,
+        cancellation: &CancellationToken,
+    ) -> anyhow::Result<Option<LocalAnswer>> {
+        query_with_metrics(
+            snapshot,
+            at,
+            operation,
+            cancellation,
+            &mut Metrics::default(),
+        )
+    }
+    fn definition(source: &str, at: Position, expected: Range) {
+        let answer = query(
+            Snapshot {
+                uri: "file:///Main.fs",
+                source,
+                version: 1,
+                source_hash: "test",
+            },
+            at,
+            Operation::Definition,
+            &CancellationToken::new(),
+        )
+        .unwrap()
+        .unwrap_or_else(|| panic!("{}\n{:?}", source, crate::treesitter::parse(source)));
+        assert_eq!(
+            answer.locations,
+            vec![Location {
+                uri: "file:///Main.fs".into(),
+                range: expected
+            }]
+        );
+    }
+    #[test]
+    fn document_class_local_shadows_constructor_parameter_after_initializer() {
+        let source = "module M\ntype Counter(value:int) =\n    let mutable value = value\n    member _.Read() = value\n    member _.Write(next:int) = value <- next\n";
+        let parameter = Range {
+            start: Position {
+                line: 1,
+                character: 13,
+            },
+            end: Position {
+                line: 1,
+                character: 18,
+            },
+        };
+        let local = Range {
+            start: Position {
+                line: 2,
+                character: 16,
+            },
+            end: Position {
+                line: 2,
+                character: 21,
+            },
+        };
+        definition(
+            source,
+            Position {
+                line: 2,
+                character: 24,
+            },
+            parameter,
+        );
+        definition(
+            source,
+            Position {
+                line: 3,
+                character: 22,
+            },
+            local,
+        );
+        definition(
+            source,
+            Position {
+                line: 4,
+                character: 31,
+            },
+            local,
+        );
+    }
+    #[test]
+    fn document_record_field_uses_annotation_owner() {
+        let source = "module M\ntype Item = { Value:int }\nlet read (item:Item) = item.Value\n";
+        definition(
+            source,
+            Position {
+                line: 2,
+                character: 28,
+            },
+            Range {
+                start: Position {
+                    line: 1,
+                    character: 14,
+                },
+                end: Position {
+                    line: 1,
+                    character: 19,
+                },
+            },
+        );
+    }
+    #[test]
+    fn document_shared_scope_record_rhs_and_pattern_definitions() {
+        definition(
+            "module M\nlet build value = { Value = value }\n",
+            Position {
+                line: 1,
+                character: 28,
+            },
+            Range {
+                start: Position {
+                    line: 1,
+                    character: 10,
+                },
+                end: Position {
+                    line: 1,
+                    character: 15,
+                },
+            },
+        );
+        definition("module M\nlet read input =\n    match input with\n    | Some value -> value\n    | None -> 0\n",Position { line:3,character:20 },Range { start:Position { line:3,character:11 },end:Position { line:3,character:16 } });
+        definition(
+            "module M\nlet build value = value\nlet result = build 1\n",
+            Position {
+                line: 2,
+                character: 13,
+            },
+            Range {
+                start: Position {
+                    line: 1,
+                    character: 4,
+                },
+                end: Position {
+                    line: 1,
+                    character: 9,
+                },
+            },
+        );
+    }
+    #[test]
+    fn document_computation_binding_definition_and_references() {
+        let source =
+            "module M\nlet result = maybe {\n    let! value = fetch()\n    return value\n}\n";
+        definition(
+            source,
+            Position {
+                line: 3,
+                character: 11,
+            },
+            Range {
+                start: Position {
+                    line: 2,
+                    character: 9,
+                },
+                end: Position {
+                    line: 2,
+                    character: 14,
+                },
+            },
+        );
+        let answer = query(
+            Snapshot {
+                uri: "file:///Main.fs",
+                source,
+                version: 1,
+                source_hash: "test",
+            },
+            Position {
+                line: 3,
+                character: 11,
+            },
+            Operation::References {
+                include_declaration: true,
+            },
+            &CancellationToken::new(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            answer.locations.iter().map(|l| l.range).collect::<Vec<_>>(),
+            vec![
+                Range {
+                    start: Position {
+                        line: 2,
+                        character: 9
+                    },
+                    end: Position {
+                        line: 2,
+                        character: 14
+                    }
+                },
+                Range {
+                    start: Position {
+                        line: 3,
+                        character: 11
+                    },
+                    end: Position {
+                        line: 3,
+                        character: 16
+                    }
+                },
+            ]
+        );
+    }
+    #[test]
+    fn document_shared_scope_pattern_references_are_closed() {
+        let source = "module M\nlet read input =\n    match input with\n    | Some value -> { Value = value }\n    | None -> { Value = 0 }\n";
+        let snapshot = Snapshot {
+            uri: "file:///Main.fs",
+            source,
+            version: 1,
+            source_hash: "test",
+        };
+        let answer = query(
+            snapshot,
+            Position {
+                line: 3,
+                character: 30,
+            },
+            Operation::References {
+                include_declaration: true,
+            },
+            &CancellationToken::new(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            answer.locations.iter().map(|l| l.range).collect::<Vec<_>>(),
+            vec![
+                Range {
+                    start: Position {
+                        line: 3,
+                        character: 11
+                    },
+                    end: Position {
+                        line: 3,
+                        character: 16
+                    }
+                },
+                Range {
+                    start: Position {
+                        line: 3,
+                        character: 30
+                    },
+                    end: Position {
+                        line: 3,
+                        character: 35
+                    }
+                },
+            ]
+        );
+    }
+}

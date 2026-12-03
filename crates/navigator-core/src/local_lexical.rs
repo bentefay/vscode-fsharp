@@ -10,7 +10,7 @@ use std::{
 };
 use tree_sitter::{Node, ParseOptions, Parser};
 
-pub const PROOF_VERSION: &str = "document-local-lexical-binder-v6";
+pub const PROOF_VERSION: &str = "document-local-lexical-binder-v7";
 pub const PARSER_FINGERPRINT: &str = "tree-sitter-fsharp-0.3.13:00943a441bd59446ed9d321f3e0e09402ec3069c623890fc0b1893717d001302:abi15";
 const MAX_SOURCE_BYTES: usize = 256 * 1024;
 const MAX_NODES: usize = 50_000;
@@ -809,6 +809,9 @@ fn rss_bytes() -> Option<usize> {
         None
     }
 }
+fn document_memory_exhausted(initial: Option<usize>, current: usize) -> bool {
+    initial.is_some_and(|initial| current.saturating_sub(initial) > 16 * 1024 * 1024)
+}
 fn query_impl(
     snapshot: Snapshot<'_>,
     at: Position,
@@ -838,10 +841,6 @@ fn query_impl(
     }
     let started = Instant::now();
     let initial_rss = rss_bytes();
-    if initial_rss.is_some_and(|n| n > 96 * 1024 * 1024) {
-        metrics.outcome = Some("rss-budget");
-        return Ok(None);
-    }
     let mut parser = Parser::new();
     parser
         .set_language(&tree_sitter_fsharp::LANGUAGE_FSHARP.into())
@@ -851,11 +850,7 @@ fn query_impl(
     let mut progress = |_: &tree_sitter::ParseState| {
         checks += 1;
         let memory_exhausted = checks % 32 == 0
-            && rss_bytes().is_some_and(|rss| {
-                rss > 96 * 1024 * 1024
-                    || initial_rss
-                        .is_some_and(|initial| rss.saturating_sub(initial) > 16 * 1024 * 1024)
-            });
+            && rss_bytes().is_some_and(|rss| document_memory_exhausted(initial_rss, rss));
         if let Some(reason) = parse_stop_reason(
             cancellation.is_cancelled(),
             started.elapsed(),
@@ -1123,6 +1118,22 @@ fn query_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn document_memory_budget_is_independent_of_index_residency() {
+        let baseline = 192 * 1024 * 1024;
+        assert!(!document_memory_exhausted(
+            Some(baseline),
+            baseline + 1024 * 1024
+        ));
+        assert!(!document_memory_exhausted(
+            Some(baseline),
+            baseline + 16 * 1024 * 1024
+        ));
+        assert!(document_memory_exhausted(
+            Some(baseline),
+            baseline + 16 * 1024 * 1024 + 1
+        ));
+    }
     #[test]
     fn budget_diagnostics_use_production_boundaries_and_precedence() {
         assert_eq!(parse_stop_reason(false, PARSE_TIME, false), None);

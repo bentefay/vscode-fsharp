@@ -156,6 +156,7 @@ fn candidate_declaration_tokens(parsed: &ParsedFile) -> impl Iterator<Item = usi
         .iter()
         .chain(&parsed.potential_bindings)
         .map(|declaration| declaration.token)
+        .chain(parsed.nominal_declarations.iter().copied())
         .chain(
             parsed
                 .record_types
@@ -1748,6 +1749,11 @@ impl Workspace {
         foreground::parse()?;
         let parsed = if project::signature(path) {
             treesitter::parse_signature(prefix)
+        } else if prefix.len() <= 256 * 1024 {
+            // Bounded physical-source suggestions need the same independent
+            // availability as acknowledged document proofs after indexing.
+            // They remain incomplete and never enter the contextual cache.
+            treesitter::parse_document(prefix)
         } else {
             parse_indexed(prefix)
         };
@@ -1941,11 +1947,31 @@ impl Workspace {
             .source_instance_project(origin, self.active_project.as_deref())
             .map(|project| project.files.iter().cloned().collect::<HashSet<_>>())
             .unwrap_or_default();
+        let owner_paths = if let Some(owner) = hint.and_then(|hint| hint.owner_spelling()) {
+            self.index
+                .ranked_candidate_paths(owner, 8, 4096, |path| {
+                    (path != origin
+                        && self.query_domain.contains(path)
+                        && !later_files.contains(path))
+                    .then_some(0)
+                })?
+                .paths
+                .into_iter()
+                .collect::<HashSet<_>>()
+        } else {
+            HashSet::new()
+        };
         let rank = |path: &str, domain: &HashSet<String>| {
             if path == origin || !domain.contains(path) || later_files.contains(path) {
                 None
             } else {
-                Some(if selected_files.contains(path) { 0 } else { 1 })
+                Some(if owner_paths.contains(path) {
+                    0
+                } else if selected_files.contains(path) {
+                    1
+                } else {
+                    2
+                })
             }
         };
         let mut selected =
@@ -4031,6 +4057,95 @@ mod integration_tests {
     }
 
     #[test]
+    fn provisional_member_candidates_prioritize_explicit_owner_spelling_before_path_cap() {
+        let (root, mut ws) = fixture();
+        let mut files = Vec::new();
+        for i in 0..35 {
+            let file = format!("F{i:02}.fs");
+            fs::write(
+                root.join(&file),
+                format!("module F{i}\ntype Other = {{ Value:int }}\n"),
+            )
+            .unwrap();
+            files.push(file);
+        }
+        fs::write(
+            root.join("Z.fs"),
+            "module Z\ntype Special = { Value:int }\n",
+        )
+        .unwrap();
+        files.extend(["Z.fs".into(), "Main.fs".into()]);
+        fs::write(
+            root.join("Test.fsproj"),
+            format!(
+                "<Project><ItemGroup>{}</ItemGroup></Project>",
+                files
+                    .iter()
+                    .map(|f| format!("<Compile Include=\"{f}\"/>"))
+                    .collect::<String>()
+            ),
+        )
+        .unwrap();
+        let source = "module Main\nlet read (item:Z.Special) = item.Value\n";
+        fs::write(root.join("Main.fs"), source).unwrap();
+        ws.dispatch("workspace/index", &json!({})).unwrap();
+        ws.background.raw_model = true;
+        ws.dispatch(
+            "document/open",
+            &json!({"path":root.join("Main.fs"),"text":source,"version":1}),
+        )
+        .unwrap();
+        let answer = ws
+            .dispatch(
+                "navigation/definition",
+                &json!({"path":root.join("Main.fs"),"line":1,"character":33,"version":1}),
+            )
+            .unwrap();
+        let expected = json!({"uri":uri(root.join("Z.fs").to_str().unwrap()),"range":{"start":{"line":1,"character":17},"end":{"line":1,"character":22}}});
+        assert_eq!(answer["locations"], json!([]), "{answer}");
+        assert_eq!(answer["candidateCompleteness"], "incomplete", "{answer}");
+        assert!(
+            answer["candidates"]
+                .as_array()
+                .is_some_and(|v| v.contains(&expected)),
+            "{answer}"
+        );
+        drop(ws);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn provisional_nominal_candidates_include_record_and_union_declarations() {
+        let (root, mut ws) = fixture();
+        let source = "module A\ntype Sample = { Value:int }\ntype Choice = | First | Second\n";
+        let origin =
+            "module Main\nlet read (value:A.Sample) = value\nlet choose (value:A.Choice) = value\n";
+        fs::write(root.join("A.fs"), source).unwrap();
+        fs::write(root.join("Main.fs"), origin).unwrap();
+        ws.dispatch("workspace/index", &json!({})).unwrap();
+        ws.background.raw_model = true;
+        ws.dispatch(
+            "document/open",
+            &json!({"path":root.join("Main.fs"),"text":origin,"version":1}),
+        )
+        .unwrap();
+        for (line, column, target_line) in [(1, 18, 1), (2, 20, 2)] {
+            let answer=ws.dispatch("navigation/definition",&json!({"path":root.join("Main.fs"),"line":line,"character":column,"version":1})).unwrap();
+            let expected = json!({"uri":uri(root.join("A.fs").to_str().unwrap()),"range":{"start":{"line":target_line,"character":5},"end":{"line":target_line,"character":11}}});
+            assert_eq!(answer["locations"], json!([]), "{answer}");
+            assert_eq!(answer["candidateCompleteness"], "incomplete", "{answer}");
+            assert!(
+                answer["candidates"]
+                    .as_array()
+                    .is_some_and(|v| v.contains(&expected)),
+                "{answer}"
+            );
+        }
+        drop(ws);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn pending_candidates_rerank_dirty_annotations_without_losing_the_union() {
         let (root, mut ws) = fixture();
         ws.background.requested = true;
@@ -4050,7 +4165,7 @@ mod integration_tests {
             let result = ws
                 .dispatch(
                     "navigation/definition",
-                    &json!({"path":path,"line":3,"character":column,"version":version}),
+                    &json!({"path":path,"line":3,"character":column}),
                 )
                 .unwrap();
             assert_eq!(result["completeness"], "unavailable", "{result}");
@@ -4165,7 +4280,7 @@ mod integration_tests {
             &json!({"path":path,"version":1,"text":fs::read_to_string(&path).unwrap()}),
         )
         .unwrap();
-        let request = json!({"path":path,"line":1,"character":5,"version":1});
+        let request = json!({"path":path,"line":1,"character":5});
         ws.dispatch("navigation/definition", &request).unwrap();
         for _ in 0..2000 {
             ws.background_step(cancellation::CancellationToken::new())
@@ -4718,7 +4833,9 @@ mod integration_tests {
             )
             .unwrap();
             let query = json!({"path":main,"line":line,"character":19,"documentVersion":version});
-            let answer = ws.dispatch("navigation/definition", &query).unwrap();
+            let mut fallback = query.clone();
+            fallback.as_object_mut().unwrap().remove("documentVersion");
+            let answer = ws.dispatch("navigation/definition", &fallback).unwrap();
             assert_ne!(answer["completeness"], "exact", "{answer}");
             assert_eq!(answer["locations"], json!([]), "{answer}");
             assert_eq!(answer["candidateCompleteness"], "incomplete", "{answer}");
@@ -4783,8 +4900,19 @@ mod integration_tests {
         )
         .unwrap();
         let query = json!({"path":main,"line":3,"character":use_column,"documentVersion":1});
-        let _first = ws.dispatch("navigation/definition", &query).unwrap();
-        let pending = ws.dispatch("navigation/definition", &query).unwrap();
+        // Unversioned queries deliberately retain coverage of the provisional
+        // candidate route; acknowledged local proofs have separate exact gates.
+        let candidate_query = |request: &Value| {
+            let mut request = request.clone();
+            request.as_object_mut().unwrap().remove("documentVersion");
+            request
+        };
+        let _first = ws
+            .dispatch("navigation/definition", &candidate_query(&query))
+            .unwrap();
+        let pending = ws
+            .dispatch("navigation/definition", &candidate_query(&query))
+            .unwrap();
         let expected = json!({"uri":uri(main.to_str().unwrap()),"range":{"start":{"line":3,"character":9},"end":{"line":3,"character":13}}});
         assert!(
             pending["candidates"]
@@ -4800,7 +4928,9 @@ mod integration_tests {
                 .unwrap();
         }
         assert_eq!(ws.background.phase, "ready");
-        let ready = ws.dispatch("navigation/definition", &query).unwrap();
+        let ready = ws
+            .dispatch("navigation/definition", &candidate_query(&query))
+            .unwrap();
         assert_eq!(ready["locations"], json!([]));
         assert_eq!(ready["completeness"], "unavailable");
         assert!(
@@ -4827,7 +4957,9 @@ mod integration_tests {
         )
         .unwrap();
         let moved_query = json!({"path":main,"line":4,"character":use_column,"documentVersion":2});
-        let shifted = ws.dispatch("navigation/definition", &moved_query).unwrap();
+        let shifted = ws
+            .dispatch("navigation/definition", &candidate_query(&moved_query))
+            .unwrap();
         assert_eq!(shifted["candidateCompleteness"], "incomplete");
         assert_eq!(shifted["locations"], json!([]));
         assert!(!shifted["candidates"]
@@ -4852,7 +4984,7 @@ mod integration_tests {
         let renamed_query =
             json!({"path":main,"line":3,"character":use_column+1,"documentVersion":3});
         let renamed_answer = ws
-            .dispatch("navigation/definition", &renamed_query)
+            .dispatch("navigation/definition", &candidate_query(&renamed_query))
             .unwrap();
         assert_eq!(renamed_answer["candidates"].as_array().unwrap().len(), 2);
         assert_eq!(
@@ -6252,7 +6384,19 @@ mod integration_tests {
                     &json!({"path":path,"line":line,"character":col,"version":version}),
                 )
                 .unwrap();
-            assert_ne!(answer["completeness"], "exact", "case{index}: {answer}");
+            if index == 1 || index == 8 {
+                // These edits replace the active-case use with a source-proven
+                // union constructor, not the old recognizer declaration.
+                let (line, column) = if index == 1 { (5, 13) } else { (3, 6) };
+                assert_eq!(answer["completeness"], "exact", "{answer}");
+                assert_eq!(
+                    answer["locations"],
+                    json!([{"uri":uri(path.to_str().unwrap()),"range":{"start":{"line":line,"character":column},"end":{"line":line,"character":column+3}}}]),
+                    "{answer}"
+                );
+            } else {
+                assert_ne!(answer["completeness"], "exact", "case{index}: {answer}");
+            }
         }
         let heldout = source.replace("Hit", "Found");
         ws.dispatch(
