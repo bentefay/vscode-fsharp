@@ -20,6 +20,15 @@ arguments, record updates and annotated results do not use that rule.
 Sequential `let!` and `use!` binders have an explicit continuation certificate.
 Their general builder/type-inference uncertainty remains intact. Parallel CE
 groups do not receive this certificate.
+Global namespace containers retain their nested scopes. Private single partial
+active cases use the ordered pattern environment; public recognizers retain
+signature-context requirements. A module alias qualifier can identify its local
+declaration even when the aliased module's exports remain unknown.
+
+Explicit anonymous-record annotations retain their field ranges and binding
+identity. Match results can retain a source owner when every branch is an alias
+or record copy of the same proven local declaration. Unknown or differently bound
+branch tails prevent that fact; matching variable spelling is insufficient.
 
 Local operator aliases and ordinary operator functions can also carry a closed
 continuation certificate from the shared syntax summary. The collector classifies

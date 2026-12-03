@@ -2,14 +2,14 @@
 //! compact token/binding summary; no tree or source is retained by this module.
 //! This resolves lexical names, not F# member overloads or inferred receiver types.
 use crate::syntax::{
-    Alias, AppliedAttribute, ArgumentSource, BindingTypeFact, CallArgumentContext,
-    CallArgumentNameCandidate, Declaration, DeclaredParameterType, ExpressionTypeCandidate,
-    ExpressionTypeRole, FactoryAtom, FunctionResultFact, FunctionReturn, Import, IntrinsicLiteral,
-    LexicalOperator, LiteralProjectionSpan, MatchBranch, MatchExpression, MemberAccess, MethodCall,
-    MethodDeclaration, ModuleScope, OperatorBinding, ParsedFile, PatternBinding,
-    PatternDeclaration, PipelineApplication, PipelineArgument, RecordExpression, RecordField,
-    RecordPatternBinding, RecordType, Token, TypeAlias, TypeSource, TypeUse, UncertainSpan,
-    UnconstrainedMember, UnionCasePayload,
+    Alias, AnonymousRecordAnnotation, AppliedAttribute, ArgumentSource, BindingTypeFact,
+    CallArgumentContext, CallArgumentNameCandidate, Declaration, DeclaredParameterType,
+    ExpressionTypeCandidate, ExpressionTypeRole, FactoryAtom, FunctionResultFact, FunctionReturn,
+    Import, IntrinsicLiteral, LexicalOperator, LiteralProjectionSpan, MatchBranch, MatchExpression,
+    MemberAccess, MethodCall, MethodDeclaration, ModuleScope, OperatorBinding, ParsedFile,
+    PatternBinding, PatternDeclaration, PipelineApplication, PipelineArgument, RecordExpression,
+    RecordField, RecordPatternBinding, RecordType, Token, TypeAlias, TypeSource, TypeUse,
+    UncertainSpan, UnconstrainedMember, UnionCasePayload,
 };
 use std::collections::{HashMap, HashSet};
 use std::{
@@ -529,6 +529,7 @@ fn parse_impl_with_projection(
         literal_islands: Vec::new(),
         anonymous_record_labels: Vec::new(),
         anonymous_record_bindings: Vec::new(),
+        anonymous_record_annotations: Vec::new(),
     };
     let mut x = Extractor {
         source,
@@ -724,6 +725,7 @@ fn unavailable(source: &str, reason: &str) -> ParsedFile {
         literal_islands: Vec::new(),
         anonymous_record_labels: Vec::new(),
         anonymous_record_bindings: Vec::new(),
+        anonymous_record_annotations: Vec::new(),
     }
 }
 
@@ -990,6 +992,23 @@ impl Extractor<'_> {
                 }
             }
             "named_module" | "namespace" | "module_defn" => {
+                let mut cursor = node.walk();
+                if node.kind() == "namespace"
+                    && node.children(&mut cursor).any(|n| n.kind() == "global")
+                {
+                    // `global` is a grammar keyword, not an identifier. Its
+                    // children still contain ordinary source scopes.
+                    let next = Context {
+                        module: String::new(),
+                        end: node.end_byte(),
+                        depth: ctx.depth + 1,
+                        top: true,
+                    };
+                    for child in children(node) {
+                        self.visit(child, &next);
+                    }
+                    return;
+                }
                 let name_node = node.child_by_field_name("name").or_else(|| {
                     children(node)
                         .into_iter()
@@ -2626,6 +2645,14 @@ impl Extractor<'_> {
         }
     }
     fn extract_match_expression(&mut self, node: Node<'_>) {
+        if self
+            .parsed
+            .match_expressions
+            .iter()
+            .any(|m| m.start == node.start_byte())
+        {
+            return;
+        }
         let groups = method_children(node)
             .into_iter()
             .filter(|n| n.kind() == "rules")
@@ -3341,6 +3368,40 @@ impl Extractor<'_> {
                             cs.iter().find(|n| !is_type_node(n.kind())),
                             cs.iter().find(|n| is_type_node(n.kind())),
                         ) {
+                            if ty.kind() == "anon_record_type" && !ty.has_error() {
+                                if let Some(binding) = simple_pattern_name(*pattern)
+                                    .and_then(|n| self.token(n))
+                                    .filter(|b| declaration_tokens.contains(b))
+                                {
+                                    if let Some(fields) = children(*ty)
+                                        .into_iter()
+                                        .find(|n| n.kind() == "record_fields")
+                                    {
+                                        let fields = children(fields)
+                                            .into_iter()
+                                            .map(|field| {
+                                                children(field)
+                                                    .into_iter()
+                                                    .find(|n| n.kind() == "identifier")
+                                                    .and_then(|n| self.token(n))
+                                            })
+                                            .collect::<Option<Vec<_>>>();
+                                        if let Some(fields) =
+                                            fields.filter(|f| !f.is_empty() && f.len() <= 256)
+                                        {
+                                            let names = fields
+                                                .iter()
+                                                .map(|t| &self.parsed.tokens[*t].text)
+                                                .collect::<HashSet<_>>();
+                                            if names.len() == fields.len() {
+                                                self.parsed.anonymous_record_annotations.push(
+                                                    AnonymousRecordAnnotation { binding, fields },
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             if let (Some(binding), Some((name, token))) = (
                                 simple_pattern_name(*pattern).and_then(|n| self.token(n)),
                                 self.named_type(*ty),
@@ -3414,6 +3475,56 @@ impl Extractor<'_> {
                                 .and_then(|n| self.token(n))
                                 .filter(|t| declaration_tokens.contains(t))
                             {
+                                // A join of aliases/nominal record copies of
+                                // the same lexical value retains that value's
+                                // owner. Prove every branch by declaration
+                                // identity; a missing tail or shadowed name
+                                // cannot be filled in by spelling agreement.
+                                if body.kind() == "match_expression"
+                                    && annotation.is_none()
+                                    && children(left).iter().all(|n| n.kind() != "typed_pattern")
+                                {
+                                    self.extract_match_expression(body);
+                                    if let Some(matched) = self
+                                        .parsed
+                                        .match_expressions
+                                        .iter()
+                                        .find(|m| m.start == body.start_byte())
+                                        .filter(|m| m.complete)
+                                    {
+                                        let aliases = matched
+                                            .branches
+                                            .iter()
+                                            .map(|branch| {
+                                                let token = match branch.tail.as_ref()? {
+                                                    TypeSource::Alias { token } => *token,
+                                                    TypeSource::Record {
+                                                        copy: Some(token),
+                                                        ..
+                                                    } => *token,
+                                                    _ => return None,
+                                                };
+                                                let declaration =
+                                                    self.parsed.local_binding(token)?;
+                                                (!declaration.top_level
+                                                    && declaration.token != binding)
+                                                    .then_some((token, declaration.token))
+                                            })
+                                            .collect::<Option<Vec<_>>>();
+                                        if let Some(aliases) = aliases.filter(|a| {
+                                            !a.is_empty()
+                                                && a.iter()
+                                                    .all(|(_, declaration)| *declaration == a[0].1)
+                                        }) {
+                                            self.parsed.binding_types.push(BindingTypeFact {
+                                                binding,
+                                                source: TypeSource::Alias {
+                                                    token: aliases[0].0,
+                                                },
+                                            });
+                                        }
+                                    }
+                                }
                                 if let Some((name, token)) = annotation {
                                     self.parsed.binding_types.push(BindingTypeFact {
                                         binding,

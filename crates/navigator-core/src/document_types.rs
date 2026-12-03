@@ -8,6 +8,7 @@ struct Environment<'a> {
     types: BTreeMap<(String, usize), Node<'a>>,
     modules: BTreeMap<String, Rc<Environment<'a>>>,
     values: BTreeMap<String, Node<'a>>,
+    active_cases: BTreeMap<String, Node<'a>>,
     module_heads: BTreeMap<String, Node<'a>>,
     owners: BTreeMap<String, Rc<Environment<'a>>>,
     fields: BTreeMap<String, Node<'a>>,
@@ -18,6 +19,7 @@ struct Environment<'a> {
 enum Role {
     Type,
     Value,
+    Pattern,
     Module,
     Field,
     RecordField,
@@ -66,6 +68,11 @@ fn resolve<'a>(
         return match role {
             Role::Type => env.types.get(&(name, arity)).copied(),
             Role::Value => env.values.get(&name).copied(),
+            Role::Pattern => env
+                .active_cases
+                .get(&name)
+                .or_else(|| env.values.get(&name))
+                .copied(),
             Role::Module => env.module_heads.get(&name).copied(),
             Role::Field => env.fields.get(&name).copied(),
             Role::RecordField => unreachable!(),
@@ -185,19 +192,24 @@ fn value_use(selected: Node<'_>, source: &str) -> Option<(Vec<String>, Role)> {
         }
         role = Role::Field;
     }
-    if matches!(
-        owner.kind(),
-        "simple_type"
-            | "generic_type"
-            | "postfix_type"
-            | "type_name"
-            | "field_pattern"
-            | "module_abbrev"
-    ) {
+    if role != Role::Module
+        && matches!(
+            owner.kind(),
+            "simple_type"
+                | "generic_type"
+                | "postfix_type"
+                | "type_name"
+                | "field_pattern"
+                | "module_abbrev"
+        )
+    {
         return None;
     }
     if owner.kind() == "identifier_pattern" && path.len() == 1 && ordinary_name(&path[0]) {
         return None;
+    }
+    if owner.kind() == "identifier_pattern" && role == Role::Value {
+        role = Role::Pattern;
     }
     Some((path, role))
 }
@@ -295,6 +307,18 @@ fn lexical_root_clear(selected: Node<'_>, target: Node<'_>, work: &mut Work<'_, 
     let nominal_case = target
         .parent()
         .is_some_and(|n| n.kind() == "union_type_case");
+    let active_case = target.kind() == "active_pattern_op_name";
+    if active_case {
+        let mut pattern = selected.parent();
+        while pattern
+            .is_some_and(|n| matches!(n.kind(), "long_identifier" | "long_identifier_or_op"))
+        {
+            pattern = pattern.and_then(|n| n.parent());
+        }
+        if pattern.is_none_or(|n| n.kind() != "identifier_pattern" || children(n).len() != 2) {
+            return false;
+        }
+    }
     if parsed.uncertain.iter().any(|span| {
         span.start <= usage.start
             && usage.start < span.end
@@ -303,9 +327,16 @@ fn lexical_root_clear(selected: Node<'_>, target: Node<'_>, work: &mut Work<'_, 
                 && parsed
                     .lexical_computation_scopes
                     .contains(&[span.start, span.end]))
-            && !(nominal_case
+            && !((nominal_case || active_case)
                 && span.reason == "Uppercase pattern requires constructor/literal lookup"
                 && span.start == usage.start)
+            && !(active_case
+                && span.reason == "Active pattern declaration requires scoped pattern resolution"
+                && parsed.pattern_declarations.iter().any(|d| {
+                    parsed.tokens[d.token].start == target.start_byte()
+                        && d.scope_start == span.start
+                        && d.scope_end == span.end
+                }))
             && !(nominal_case
                 && span.reason == "Active pattern declaration requires scoped pattern resolution"
                 && span.start < target.start_byte())
@@ -456,6 +487,7 @@ fn scope<'a>(
                     .and_then(|n| ids(*n, work.source))
                     .and_then(|p| module(&visible, &p));
                 let name = raw(*head, work.source).to_owned();
+                visible.module_heads.insert(name.clone(), *head);
                 visible.modules.remove(&name);
                 if let Some(target) = target {
                     visible.modules.insert(name, target);
@@ -478,6 +510,13 @@ fn scope<'a>(
                     visible.types.extend(target.types.clone());
                     visible.modules.extend(target.modules.clone());
                     visible.values.extend(target.values.clone());
+                    visible.active_cases.extend(target.active_cases.clone());
+                    for name in target.values.keys() {
+                        visible.active_cases.remove(name);
+                    }
+                    for name in target.active_cases.keys() {
+                        visible.values.remove(name);
+                    }
                     visible.module_heads.extend(target.module_heads.clone());
                     visible.owners.extend(target.owners.clone());
                     visible.labels.extend(target.labels.clone());
@@ -551,8 +590,14 @@ fn scope<'a>(
                             })
                         {
                             visible.values.extend(owner.values.clone());
+                            for name in owner.values.keys() {
+                                visible.active_cases.remove(name);
+                            }
                             if public {
                                 exported.values.extend(owner.values.clone());
+                                for name in owner.values.keys() {
+                                    exported.active_cases.remove(name);
+                                }
                             }
                         }
                     }
@@ -609,15 +654,55 @@ fn scope<'a>(
                                     && name(raw(*n, work.source)))
                         })
                     }) {
+                        let cases = children(active);
+                        let single_partial = cases
+                            .iter()
+                            .filter(|n| {
+                                n.kind() == "active_pattern_op_name" && raw(**n, work.source) != "_"
+                            })
+                            .count()
+                            == 1
+                            && raw(active, work.source).contains("|_|")
+                            // Public recognizers retain the existing signature
+                            // target policy. Private source cases are local to
+                            // this implementation and never exported here.
+                            && children(head).iter().any(|n| n.kind()=="access_modifier" && raw(*n,work.source)=="private")
+                            && children(head)
+                                .iter()
+                                .find(|n| n.kind() == "argument_patterns")
+                                .is_some_and(|n| children(*n).len() == 1)
+                            && !children(item).iter().any(|n| n.kind() == "attributes")
+                            && !item.parent().is_some_and(|n| {
+                                children(n).iter().any(|n| n.kind() == "attributes")
+                            });
                         // A recognizer body may be unsupported, but its explicit
                         // case header cannot bind unrelated module values.
                         for case in children(active) {
                             visible.values.remove(raw(case, work.source));
                             exported.values.remove(raw(case, work.source));
+                            visible.active_cases.remove(raw(case, work.source));
+                            exported.active_cases.remove(raw(case, work.source));
+                            if single_partial && case.kind() == "active_pattern_op_name" {
+                                visible
+                                    .active_cases
+                                    .insert(raw(case, work.source).into(), case);
+                                if !children(head).iter().any(|n| {
+                                    n.kind() == "access_modifier"
+                                        && raw(*n, work.source) == "private"
+                                }) {
+                                    exported
+                                        .active_cases
+                                        .insert(raw(case, work.source).into(), case);
+                                } else {
+                                    exported.active_cases.remove(raw(case, work.source));
+                                }
+                            }
                         }
                     } else {
                         visible.values.clear();
                         exported.values.clear();
+                        visible.active_cases.clear();
+                        exported.active_cases.clear();
                     }
                     if contains {
                         return None;
@@ -637,6 +722,8 @@ fn scope<'a>(
                 visible
                     .values
                     .insert(raw(target, work.source).into(), target);
+                visible.active_cases.remove(raw(target, work.source));
+                exported.active_cases.remove(raw(target, work.source));
                 if !children(head)
                     .iter()
                     .any(|n| n.kind() == "access_modifier" && raw(*n, work.source) == "private")
@@ -800,6 +887,16 @@ mod tests {
         check("module M\nmodule Types =\n    [<RequireQualifiedAccess>]\n    type State = | Ready | Waiting\n    type «Item» = { Value:int }\nopen Types\nlet useItem (item:§Item) = item\n",true);
     }
 
+    #[test]
+    fn document_module_alias_qualifier_has_identity_without_export_inventory() {
+        check("module M\nmodule «Alias» = External.Service\nlet make (input:§Alias.IClient) = input\n", true);
+        check("module M\nmodule «Alias» = External.Service\nopen Unknown\nlet make (input:§Alias.IClient) = input\n", false);
+    }
+    #[test]
+    fn document_active_case_definition_uses_ordered_pattern_scope() {
+        check("module M\ntype State = | Ready | Waiting\nlet private (|«Ready»|_|) (state:State) : Option<State> = Some state\nlet read state =\n    match state with\n    | §Ready value -> value\n    | _ -> state\n", true);
+        check("module M\nlet (|«Observed»|_|) state = Some state\nopen External\nlet read state = match state with | §Observed value -> value | _ -> state\n", false);
+    }
     #[test]
     fn document_active_pattern_headers_only_shadow_their_declared_names() {
         check("module M\ntype State = | «Ready» | Waiting\nlet (|Observed|_|) state = Some state\nlet read state =\n    match state with\n    | §Ready -> 1\n    | _ -> 0\n",true);

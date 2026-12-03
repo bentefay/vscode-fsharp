@@ -246,6 +246,8 @@ for (const [name, source, cursor, declaration, uses] of [
   ['sequential computation binder', 'module M\nlet result = maybe {\n    let! value = fetch()\n    return value\n}\n', {line:3,character:11}, [2,9,2,14], [[3,11,3,16]]],
   ['callback match body', 'module M\nlet f = call(fun value -> match 1 with | _ -> value)\n', {line:1,character:46}, [1,17,1,22], [[1,46,1,51]]],
   ['local operator alias', 'module M\nlet combine f x y =\n    let (<*>) = apply\n    f x <*> y\n', {line:3,character:9}, [2,9,2,12], [[3,8,3,11]]],
+  ['anonymous record annotation', 'module M\nlet read (options: {| Enabled:bool; Count:int |}) = options.Enabled\n', {line:1,character:60}, [1,22,1,29], null],
+  ['global namespace callback', 'namespace global\nmodule Helpers =\n    let run input = call (fun value -> value)\n', {line:2,character:39}, [2,30,2,35], [[2,39,2,44]]],
 ]) {
   test(name + ' keeps current definition and independently closed references through dirty/restart', async t => {
     const editor = await setup(t, source);

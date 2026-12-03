@@ -36,11 +36,26 @@ fn record_member_target(
     let Some(member) = parsed.member_accesses.iter().find(|m| m.token == token) else {
         return Ok(None);
     };
+    let anonymous_field = |receiver: &Declaration| {
+        parsed
+            .anonymous_record_annotations
+            .iter()
+            .find(|a| a.binding == receiver.token)
+            .and_then(|a| {
+                a.fields
+                    .iter()
+                    .find(|t| parsed.tokens[**t].text == parsed.tokens[token].text)
+            })
+            .copied()
+    };
     let mut fact = member.source.as_ref();
     if fact.is_none() {
         let Some(receiver) = binding(parsed, member.receiver) else {
             return Ok(None);
         };
+        if let Some(field) = anonymous_field(receiver) {
+            return Ok(Some(field));
+        }
         fact = parsed
             .binding_types
             .iter()
@@ -54,6 +69,9 @@ fn record_member_target(
                 let Some(receiver) = binding(parsed, *token) else {
                     return Ok(None);
                 };
+                if let Some(field) = anonymous_field(receiver) {
+                    return Ok(Some(field));
+                }
                 fact = parsed
                     .binding_types
                     .iter()
@@ -307,6 +325,75 @@ mod tests {
                 uri: "file:///Main.fs".into(),
                 range: expected
             }]
+        );
+    }
+    #[test]
+    fn document_match_owner_requires_every_branch_to_share_a_binding() {
+        for second in ["other", "unknown()", "(let seed = other in seed)"] {
+            let source = format!("module M\ntype State = {{ Value:int }}\nlet read choice (other:State) =\n    let seed:State = {{ Value=0 }}\n    let result =\n        match choice with\n        | First -> seed\n        | Second -> {second}\n    result.Value\n");
+            assert!(
+                query(
+                    Snapshot {
+                        uri: "file:///Main.fs",
+                        source: &source,
+                        version: 1,
+                        source_hash: "test"
+                    },
+                    Position {
+                        line: 8,
+                        character: 11
+                    },
+                    Operation::Definition,
+                    &CancellationToken::new()
+                )
+                .unwrap()
+                .is_none(),
+                "{source}"
+            );
+        }
+    }
+    #[test]
+    fn document_match_record_result_preserves_shared_copy_owner() {
+        definition("module M\ntype State = { Value:int }\nlet read choice =\n    let seed:State = { Value=0 }\n    let result =\n        match choice with\n        | First -> seed\n        | Second -> { seed with Value=1 }\n    result.Value\n", Position { line: 8, character: 11 }, Range { start: Position { line: 1, character: 15 }, end: Position { line: 1, character: 20 } });
+    }
+    #[test]
+    fn document_anonymous_record_member_uses_explicit_annotation() {
+        definition(
+            "module M\nlet read (options: {| Enabled:bool; Count:int |}) = options.Enabled\n",
+            Position {
+                line: 1,
+                character: 60,
+            },
+            Range {
+                start: Position {
+                    line: 1,
+                    character: 22,
+                },
+                end: Position {
+                    line: 1,
+                    character: 29,
+                },
+            },
+        );
+    }
+    #[test]
+    fn document_global_namespace_preserves_nested_lexical_scope() {
+        definition(
+            "namespace global\nmodule Helpers =\n    let run input = call (fun value -> value)\n",
+            Position {
+                line: 2,
+                character: 39,
+            },
+            Range {
+                start: Position {
+                    line: 2,
+                    character: 30,
+                },
+                end: Position {
+                    line: 2,
+                    character: 35,
+                },
+            },
         );
     }
     #[test]

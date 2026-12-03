@@ -178,6 +178,12 @@ pub struct BindingTypeFact {
     pub binding: usize,
     pub source: TypeSource,
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AnonymousRecordAnnotation {
+    pub binding: usize,
+    pub fields: Vec<usize>,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FunctionReturn {
     pub binding: usize,
@@ -554,6 +560,8 @@ pub struct ParsedFile {
     pub anonymous_record_labels: Vec<usize>,
     #[serde(default)]
     pub anonymous_record_bindings: Vec<usize>,
+    #[serde(default)]
+    pub anonymous_record_annotations: Vec<AnonymousRecordAnnotation>,
 }
 
 fn ident_start(c: char) -> bool {
@@ -990,6 +998,7 @@ pub fn parse(src: &str) -> ParsedFile {
         literal_islands: Vec::new(),
         anonymous_record_labels: Vec::new(),
         anonymous_record_bindings: Vec::new(),
+        anonymous_record_annotations: Vec::new(),
     }
 }
 
