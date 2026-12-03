@@ -5839,6 +5839,21 @@ mod tests {
     fn certify_type_names(path: &PathBuf, ws: &mut Workspace, names: Value) {
         certify_type_environment(path, ws, names, json!({}));
     }
+    fn partial_provider_inventory(path: &PathBuf, ws: &mut Workspace) {
+        let inventory = ws.builtin_path.as_ref().unwrap();
+        let mut env: Value = serde_json::from_slice(&fs::read(inventory).unwrap()).unwrap();
+        env["schemaVersion"] = json!(3);
+        env["environmentCoverageVersion"] = json!(1);
+        env["certificateScope"] = json!("scoped-external-declaration-inventory-v1");
+        env["completeness"] = json!("partial");
+        env["typeNameInventory"] = json!("known-external-type-declarations");
+        env["scopeNameInventory"] = json!("known-external-namespace-and-module-declarations");
+        env["termNameInventory"] = json!("known-external-expression-bindings");
+        env["referenceBindings"][0]["assemblyName"] = json!("Certificate");
+        env["referenceBindings"][0]["isWorkspace"] = json!(false);
+        env["unknownDomains"] = json!([{"assemblyIdentity":{"assemblyPath":path.join("Certificate.dll"),"assemblyName":"Certificate","fullName":"Certificate"},"reason":"type-provider","providerRoot":"External.Provider","observedNamespace":"External","coverage":{"namespaceExports":"unknown","autoOpenExports":"unknown","nestedTypes":"unknown","members":"unknown"}}]);
+        fs::write(inventory, env.to_string()).unwrap();
+    }
     fn ordered_source_fixture(source: &str, files: &[(&str, &str)]) -> (PathBuf, Workspace) {
         let (path, mut ws) = workspace(source);
         let mut compile = String::new();
@@ -5854,6 +5869,60 @@ mod tests {
         .unwrap();
         certify_type_names(&path, &mut ws, json!({}));
         (path, ws)
+    }
+    #[test]
+    fn nominal_local_after_partial_open_preserves_later_open_and_sibling_boundaries() {
+        let source = "module Consumer\nopen External\nmodule Types =\n    type State = | First | Last\n    module State =\n        let companion (value:State) = value\n    module Child =\n        let child (value:State) = value\n    module Later =\n        open External\n        let later (value:State) = value\n    module Sibling =\n        let sibling (value:State) = value\nopen Types\nlet opened (value:State) = value\nmodule LaterUse =\n    open External\n    let later (value:State) = value\nmodule SiblingUse =\n    let sibling (value:State) = value\n";
+        let (path, mut ws) = workspace(source);
+        certify_type_names(&path, &mut ws, json!({}));
+        partial_provider_inventory(&path, &mut ws);
+        for phase in 0..3 {
+            let shift = usize::from(phase == 1);
+            if phase == 1 {
+                ws.dispatch("document/change", &json!({"path":path.join("Main.fs"),"version":2,"text":format!("// unsaved offset\n{source}")})).unwrap();
+            } else if phase == 2 {
+                drop(ws);
+                ws = Workspace::open(&json!({"root":path})).unwrap();
+                certify_type_names(&path, &mut ws, json!({}));
+                partial_provider_inventory(&path, &mut ws);
+            }
+            for line in [5, 7, 12, 14, 19] {
+                let column = source.lines().nth(line).unwrap().find(":State").unwrap() + 1;
+                let answer = query(
+                    &mut ws,
+                    &path,
+                    "navigation/definition",
+                    line + shift,
+                    column,
+                );
+                assert_eq!(
+                    answer["completeness"], "exact",
+                    "phase={phase} line={line}: {answer}"
+                );
+                assert_eq!(
+                    answer["locations"],
+                    json!([{"uri":project::uri(path.join("Main.fs").to_str().unwrap()),"range":{"start":{"line":3+shift,"character":9},"end":{"line":3+shift,"character":14}}}])
+                );
+            }
+            for line in [10, 17] {
+                let column = source.lines().nth(line).unwrap().find(":State").unwrap() + 1;
+                let answer = query(
+                    &mut ws,
+                    &path,
+                    "navigation/definition",
+                    line + shift,
+                    column,
+                );
+                assert_ne!(
+                    answer["completeness"], "exact",
+                    "A later unknown open is a competing environment update: {answer}"
+                );
+                assert!(answer["locations"].as_array().unwrap().is_empty());
+            }
+        }
+        assert_eq!(ws.index.counters.helper_starts, 0);
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
     }
     #[test]
     fn nominal_force_index_reschedules_ready_transient_refusal_preparation() {
@@ -6253,19 +6322,7 @@ mod tests {
         let source = "module Consumer\nopen Domain.Types\nlet finish p = State.Done p\nlet empty p = State.isEmpty p\nlet read state = match state with | Active s -> s.Flag\n";
         let data = "module Domain.Types\ntype Payload = { Flag: int }\ntype State = Active of Payload | Done of Payload\nmodule State =\n    let isEmpty (s: Payload) = s.Flag\n";
         let (path, mut ws) = ordered_source_fixture(source, &[("Data.fs", data)]);
-        let inventory = ws.builtin_path.as_ref().unwrap();
-        let mut env: Value = serde_json::from_slice(&fs::read(inventory).unwrap()).unwrap();
-        env["schemaVersion"] = json!(3);
-        env["environmentCoverageVersion"] = json!(1);
-        env["certificateScope"] = json!("scoped-external-declaration-inventory-v1");
-        env["completeness"] = json!("partial");
-        env["typeNameInventory"] = json!("known-external-type-declarations");
-        env["scopeNameInventory"] = json!("known-external-namespace-and-module-declarations");
-        env["termNameInventory"] = json!("known-external-expression-bindings");
-        env["referenceBindings"][0]["assemblyName"] = json!("Certificate");
-        env["referenceBindings"][0]["isWorkspace"] = json!(false);
-        env["unknownDomains"] = json!([{"assemblyIdentity":{"assemblyPath":path.join("Certificate.dll"),"assemblyName":"Certificate","fullName":"Certificate"},"reason":"type-provider","providerRoot":"External.Provider","observedNamespace":"External","coverage":{"namespaceExports":"unknown","autoOpenExports":"unknown","nestedTypes":"unknown","members":"unknown"}}]);
-        fs::write(inventory, env.to_string()).unwrap();
+        partial_provider_inventory(&path, &mut ws);
         for (line, name) in [(2, "Done"), (3, "isEmpty"), (4, "Active"), (4, "Flag")] {
             let col = source.lines().nth(line).unwrap().find(name).unwrap();
             for method in ["navigation/definition", "navigation/references"] {
