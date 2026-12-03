@@ -1,0 +1,121 @@
+{
+  "schemaVersion": 1,
+  "authoredBeforeExecution": true,
+  "cases": [
+    {
+      "id": "common-crossfile-type",
+      "query": {
+        "file": "common/server/src/Common.Domain/Aggregates/Calls.fs",
+        "line": 25,
+        "character": 23,
+        "token": "CallParticipant"
+      },
+      "target": {
+        "file": "common/server/src/Common.Domain/Types.fs",
+        "range": {
+          "start": {
+            "line": 1364,
+            "character": 5
+          },
+          "end": {
+            "line": 1364,
+            "character": 20
+          }
+        },
+        "token": "CallParticipant"
+      }
+    },
+    {
+      "id": "urgent-qualified-call",
+      "query": {
+        "file": "urgent-care/server/src/Consults.Domain/AggregateHelpers/Calls.fs",
+        "line": 35,
+        "character": 34,
+        "token": "hasNoInvitees"
+      },
+      "target": {
+        "file": "common/server/src/Common.Domain/Aggregates/Calls.fs",
+        "range": {
+          "start": {
+            "line": 525,
+            "character": 12
+          },
+          "end": {
+            "line": 525,
+            "character": 25
+          }
+        },
+        "token": "hasNoInvitees"
+      }
+    },
+    {
+      "id": "domain-union-qualified",
+      "query": {
+        "file": "cub-care/server/CubCare.Domain/AggregateHelpers/Calls.fs",
+        "line": 17,
+        "character": 16,
+        "token": "Completed"
+      },
+      "target": {
+        "file": "common/server/src/Common.Domain/Aggregates/Calls.fs",
+        "range": {
+          "start": {
+            "line": 513,
+            "character": 10
+          },
+          "end": {
+            "line": 513,
+            "character": 19
+          }
+        },
+        "token": "Completed"
+      }
+    },
+    {
+      "id": "types-crossfile-type",
+      "query": {
+        "file": "cub-care/server/CubCare.Application/MaterializedProjectionTypes/Calls.fs",
+        "line": 14,
+        "character": 26,
+        "token": "CallAudioFileTranscript"
+      },
+      "target": {
+        "file": "common/server/src/Common.Domain/Aggregates/Calls.fs",
+        "range": {
+          "start": {
+            "line": 268,
+            "character": 9
+          },
+          "end": {
+            "line": 268,
+            "character": 32
+          }
+        },
+        "token": "CallAudioFileTranscript"
+      }
+    },
+    {
+      "id": "projection-crossfile-function",
+      "query": {
+        "file": "cub-care/server/CubCare.Application/MaterializedProjections/Calls.fs",
+        "line": 150,
+        "character": 97,
+        "token": "from"
+      },
+      "target": {
+        "file": "cub-care/server/CubCare.Application/MaterializedProjectionTypes/Calls.fs",
+        "range": {
+          "start": {
+            "line": 43,
+            "character": 8
+          },
+          "end": {
+            "line": 43,
+            "character": 12
+          }
+        },
+        "token": "from"
+      }
+    }
+  ]
+}

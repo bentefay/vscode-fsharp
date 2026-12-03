@@ -45,14 +45,21 @@ module EvaluationEnvironment =
         | true,value -> SHA256.HashData(Encoding.UTF8.GetBytes value) |> Convert.ToHexString |> fun s -> s.ToLowerInvariant()
         | _ -> "missing"
     let loggerPath () = Path.Combine(AppContext.BaseDirectory,"FSharpNavigator.EvaluationLogger.dll")
-    let trace (path:string) (arguments:string list) =
+    let trace (traceDirectory:string) (path:string) (arguments:string list) =
         let logger=loggerPath()
         if not(File.Exists logger) then failwith "Evaluation event logger is missing; rebuild the semantic helper"
         let output=Path.Combine(Path.GetTempPath(),"fsharp-evaluation-"+Guid.NewGuid().ToString("N")+".json")
         try
             let argument="-logger:ConsumptionLogger,"+logger+";"+output
-            let code,_,errors=Processes.runWithEnvironment overrides (Processes.dotnet()) (arguments @ [argument]) (Path.GetDirectoryName path) 120000
-            if code<>0 then failwith $"MSBuild dependency trace failed for {path}: {errors}"
+            let code,outputText,errors=Processes.runWithEnvironment overrides (Processes.dotnet()) (arguments @ [argument]) (Path.GetDirectoryName path) 120000
+            // Explicit diagnostic output only; never used as an acceptance
+            // certificate. Keep failed traces as well as successful ones.
+            if traceDirectory<>"" then
+                Directory.CreateDirectory traceDirectory |> ignore
+                for file in [output;output+".partial"] do
+                    if File.Exists file then
+                        File.Copy(file,Path.Combine(traceDirectory,Path.GetFileNameWithoutExtension(path)+"-"+Path.GetFileName(file)),false)
+            if code<>0 then failwith $"MSBuild dependency trace failed for {path}: {errors}\n{outputText}"
             if not(File.Exists output) then failwith "MSBuild did not produce an evaluation dependency trace"
             use document=JsonDocument.Parse(File.ReadAllText output)
             let result=document.RootElement.Clone()

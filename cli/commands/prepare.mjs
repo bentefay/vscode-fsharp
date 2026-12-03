@@ -30,6 +30,11 @@ function preparationDiagnostics(projects) {
     : /globalization|environment contract|pinned dotnet host|wrapper\/executable|resolver\/property-function/i.test(message) ? 1 : 2;
   return diagnostics.sort((left, right) => priority(left) - priority(right)).slice(0, 4).join('; ');
 }
+function requireCompleteGraph(model) {
+  if (model.completeness !== 'exact' || !Array.isArray(model.projects) || model.projects.length === 0) {
+    throw new Error(`Incomplete project graph; no reusable context can be prepared. ${(model.diagnostics || []).slice(0, 8).join('; ') || 'No evaluated projects were returned.'}`);
+  }
+}
 async function writeJson(file, value) {
   await mkdir(path.dirname(file), { recursive: true });
   const temp = `${file}.${process.pid}.tmp`;
@@ -68,9 +73,11 @@ function selection(command) {
   const params = { root: absolute(command.workspaceRoot), configuration: command.configuration };
   if (command.solution) params.solution = absolute(command.solution);
   if (command.framework) params.targetFramework = command.framework;
+  if (command.traceDirectory) params.traceDirectory = absolute(command.traceDirectory);
   return params;
 }
 async function exportCatalog(helper, model, selected, timeout, metrics, filename, batchSize) {
+  requireCompleteGraph(model);
   const references = [...new Set(model.projects.flatMap(project => project.assemblyReferences || []))];
   const ownedPaths = new Set(model.projects.flatMap(project => [project.outputPath, ...(project.workspaceAssemblyReferences || [])]).filter(Boolean).map(file => path.resolve(file)));
   if (model.projects.some(project => !Array.isArray(project.workspaceAssemblyReferences))) throw new Error('Project manifest lacks workspace assembly provenance; reevaluate with the current helper before exporting libraries.');
@@ -113,6 +120,7 @@ async function exportCatalog(helper, model, selected, timeout, metrics, filename
   }
 }
 async function exportEnvironment(helper, model, timeout, metrics, filename) {
+  requireCompleteGraph(model);
   if (model.projects.some(project => !Array.isArray(project.workspaceAssemblyReferences))) throw new Error('Project manifest lacks workspace assembly provenance; reevaluate before exporting the import environment.');
   const owned = new Set(model.projects.flatMap(project => [project.outputPath, ...(project.workspaceAssemblyReferences || [])]).filter(Boolean).map(file => path.resolve(file)));
   const references = [...new Set(model.projects.flatMap(project => project.assemblyReferences || []))];
@@ -171,6 +179,7 @@ class ProjectOptions extends Command {
   helper = Option.String('--helper');
   timeout = Option.String('--timeout-ms', '300000');
   metrics = Option.String('--metrics');
+  traceDirectory = Option.String('--trace-dir', { description: 'Retain private MSBuild dependency and runtime traces for explicit qualification.' });
   batchSize = Option.String('--library-batch-size', '1');
   async helperContext() {
     const timeout = Number(this.timeout);
@@ -186,6 +195,7 @@ export class EvaluateCommand extends ProjectOptions {
     const { helper, params, timeout, metrics } = await this.helperContext();
     const model = await request(helper, 'workspace/evaluate', params, timeout, metrics);
     await writeJson(absolute(this.output), model);
+    requireCompleteGraph(model);
     console.log(`Evaluated ${model.projects.length} projects: ${absolute(this.output)}`);
   }
 }
@@ -226,17 +236,16 @@ export class PrepareCommand extends ProjectOptions {
     if (process.env.FN_DEVENV === '1') console.error('The committed Nix toolchain has no validated reusable-preparation profile. The helper checks the actual SDK, loader and locale inputs; unsupported contexts cannot generate editor settings. See nix/README.md.');
     const output = absolute(this.output);
     if (this.sharedContext && (!Number.isSafeInteger(Number(this.sharedMemoryMb)) || Number(this.sharedMemoryMb) < 32 || Number(this.sharedMemoryMb) > 4096)) throw new Error('--shared-context-max-mb must be an integer from 32 to 4096.');
-    if (this.nativeIndex || this.sharedContext) {
-      // Reserve a fresh generation before writing even its project model.
-      // A failed retry must not change files referenced by older settings.
-      await mkdir(path.dirname(output), { recursive: true });
-      try { await mkdir(output); }
-      catch (error) { if (error.code === 'EEXIST') throw new Error('Experimental/native-index preparation requires a new --out directory; the existing generation was left unchanged.'); throw error; }
-    }
+    // Every mode uses a fresh generation. An ordinary JSON preparation failure
+    // must not overwrite the model referenced by previously valid settings.
+    await mkdir(path.dirname(output), { recursive: true });
+    try { await mkdir(output); }
+    catch (error) { if (error.code === 'EEXIST') throw new Error('Preparation requires a new --out directory; the existing generation was left unchanged.'); throw error; }
     const { helper, params, timeout, metrics } = await this.helperContext();
     const model = await request(helper, 'workspace/evaluate', params, timeout, metrics);
     const modelFile = path.join(output, 'projects.json');
     await writeJson(modelFile, model);
+    requireCompleteGraph(model);
     const unsupported = model.projects.filter(project => project.membershipReusable !== true || project.environmentCertificate?.version !== 4 || project.environmentCertificate?.contract !== 'dotnet-msbuild-observed-v4');
     if (unsupported.length) throw new Error(`Project preparation cannot certify reusable source order: ${preparationDiagnostics(unsupported)}. No editor settings were generated. Review all diagnostics in ${modelFile} for ${unsupported.map(project => project.path).join(', ')}.`);
     let catalogFile = path.join(output, 'libraries.json');

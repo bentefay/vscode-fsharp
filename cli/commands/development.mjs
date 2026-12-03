@@ -44,7 +44,7 @@ export async function check() {
   await exec('python3', ['scripts/test_dependency_age.py']);
   await exec('python3', ['scripts/test_normalize_vsix.py']);
   await exec('python3', ['evaluation/test_engine_corpus_gate.py']);
-  await exec('node', ['--test', 'scripts/restore-parser-sources.test.mjs', 'scripts/package-output.test.mjs', 'scripts/isolated-install.test.mjs', 'extension/test/e2e/manifest.test.cjs', 'extension/test/editorLaunch.test.cjs']);
+  await exec('node', ['--test', 'scripts/restore-parser-sources.test.mjs', 'scripts/package-output.test.mjs', 'scripts/isolated-install.test.mjs', 'scripts/prepare-context.test.mjs', 'extension/test/e2e/manifest.test.cjs', 'extension/test/editorLaunch.test.cjs']);
   await exec('node',['node_modules/typescript/bin/tsc','-p','extension/tsconfig.json','--noEmit']);
   await exec('cargo',['fmt','--all','--','--check']);
   await exec('cargo',['test','--workspace','--locked']);
@@ -93,6 +93,21 @@ export class TestCommand extends Command {
   layer=Option.String();
   async execute(){
     if(this.layer==='installer') { await exec('node',['--test','scripts/isolated-install.test.mjs']); return; }
+    if(this.layer==='preparation') { await exec('node',['--test','scripts/prepare-context.test.mjs']); return; }
+    if(this.layer==='project-evaluation') {
+      if (!process.env.FSHARP_CONTEXT_OUTPUT) throw new Error('FSHARP_CONTEXT_OUTPUT is required for the explicit disposable producer qualification.');
+      await exec('python3', ['scripts/dependency-age.py', '--cached']);
+      await exec('python3', ['semantic/tests/current_project_context.py'], { timeout: 180000 });
+      return;
+    }
+    if(this.layer==='context') {
+      for (const key of ['FSHARP_CONTEXT_ROOT', 'FSHARP_CONTEXT_OUTPUT']) if (!process.env[key]) throw new Error(`${key} is required for the authored project-context gate.`);
+      await exec('python3', ['evaluation/context_navigation.py', '--root', process.env.FSHARP_CONTEXT_ROOT,
+        '--binary', process.env.FSHARP_BACKEND_PATH || path.join(root, 'target/release/fsharp-navigator'),
+        '--output', process.env.FSHARP_CONTEXT_OUTPUT,
+        ...(process.env.FSHARP_CONTEXT_SETTINGS ? ['--settings', process.env.FSHARP_CONTEXT_SETTINGS] : [])], { timeout: 300000 });
+      return;
+    }
     if(this.layer==='corpus') {
       const inputs = [['FSHARP_CORPUS_GRACE', '--grace-root'], ['FSHARP_CORPUS_FSCHECK', '--fscheck-root'], ['FSHARP_CORPUS_COMPILER', '--compiler-root'], ['FSHARP_CORPUS_OUTPUT', '--output']];
       const missing = inputs.filter(([key]) => !process.env[key]).map(([key]) => key);
@@ -133,7 +148,7 @@ export class TestCommand extends Command {
     }
     if(this.layer==='integration'){await build();return testHost(false);}
     if(this.layer==='ui'){await build();return testHost(true);}
-    throw new Error('Expected unit, document, decompiler, helper, safety, installer, corpus (pinned real-source engine gate), e2e, adapter (mocked editor API with real Rust), integration, or ui.');
+    throw new Error('Expected unit, document, decompiler, helper, safety, installer, preparation, project-evaluation (explicit producer controls), context (authored cross-file gate), corpus (pinned real-source engine gate), e2e, adapter (mocked editor API with real Rust), integration, or ui.');
   }
 }
 export class VerifyCommand extends Command {

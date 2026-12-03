@@ -16,7 +16,7 @@ module MetadataContract =
         let compiler=typeof<FSharpChecker>.Assembly
         let informational=compiler.GetCustomAttribute<AssemblyInformationalVersionAttribute>().InformationalVersion
         if compiler.FullName<>compilerIdentity || informational<>compilerVersion then
-            failwith "Metadata producer compiler profile is not supported by this semantic contract"
+            failwith $"Metadata producer compiler profile is not supported by this semantic contract: observed {compiler.FullName}; {informational}; {RuntimeInformation.FrameworkDescription}. Expected {compilerIdentity}; {compilerVersion}."
         let exporter=typeof<ProjectModel>.Assembly
         let inputs=[|Fingerprints.file exporter.Location;Fingerprints.file compiler.Location|]
         let producer=Json.node {|

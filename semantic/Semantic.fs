@@ -298,7 +298,7 @@ module Semantic =
         if (Json.array "documents" parameters).Length<>0 then
             failwith "semantic/export accepts clean disk snapshots only; save or discard dirty documents first"
         overlays.Clear()
-        let workspace=Evaluation.workspace parameters
+        let workspace=Evaluation.workspace parameters |> Evaluation.requireComplete
         checker.Value.InvalidateAll()
         let options=projectOptions workspace
         let stamp path = {path=Paths.canonical path;sha256=fileHash path |> fun s -> s.ToLowerInvariant()}
@@ -468,7 +468,7 @@ module Semantic =
         for document in Json.array "documents" parameters do
             let path=Json.str "path" "" document |> Paths.canonical
             overlays[path] <- Json.str "text" "" document
-        let workspace=Evaluation.workspace parameters
+        let workspace=Evaluation.workspace parameters |> Evaluation.requireComplete
         checker.Value.InvalidateAll()
         let options=projectOptions workspace
         let path, project, checkedFile, symbolUse=atCursor parameters workspace options

@@ -55,9 +55,9 @@ module Evaluation =
         if beginJson < 0 then failwith $"MSBuild returned no JSON for {path}: {output}"
         JsonDocument.Parse(output.Substring(beginJson))
 
-    let project path tfm configuration =
+    let project path tfm configuration traceDirectory =
         let environmentStart=EvaluationEnvironment.snapshot()
-        let preliminaryTrace=EvaluationEnvironment.trace path ((arguments path tfm configuration) @ ["-target:_CheckForInvalidConfigurationAndPlatform"])
+        let preliminaryTrace=EvaluationEnvironment.trace traceDirectory path ((arguments path tfm configuration) @ ["-target:_CheckForInvalidConfigurationAndPlatform"])
         use preliminary = invoke path tfm configuration false
         let property name (doc: JsonDocument) =
             match Json.tryProp "Properties" doc.RootElement with Some x -> Json.str name "" x | _ -> ""
@@ -66,7 +66,7 @@ module Evaluation =
             let single = property "TargetFramework" preliminary
             if single <> "" then single else
             property "TargetFrameworks" preliminary |> fun s -> s.Split(';',StringSplitOptions.RemoveEmptyEntries) |> Array.tryHead |> Option.defaultValue ""
-        let evaluatedTrace=EvaluationEnvironment.trace path ((arguments path selectedTfm configuration) @ ["-target:Compile"])
+        let evaluatedTrace=EvaluationEnvironment.trace traceDirectory path ((arguments path selectedTfm configuration) @ ["-target:Compile"])
         let traces=[|preliminaryTrace;evaluatedTrace|]
         use evaluated = invoke path selectedTfm configuration true
         let root = evaluated.RootElement
@@ -138,20 +138,30 @@ module Evaluation =
         if not (Directory.Exists root) then failwith $"Workspace directory not found: {root}"
         let tfm = Json.str "targetFramework" "" parameters
         let configuration = Json.str "configuration" "Debug" parameters
+        let traceDirectory = Json.str "traceDirectory" "" parameters
+        if traceDirectory<>"" && not(Path.IsPathRooted traceDirectory) then failwith "Trace directory must be absolute"
         let initial = selectedProjects root parameters
         if initial.Length=0 then failwith "No F# projects found; script evaluation is not yet supported"
         let seen = HashSet<string>(Paths.comparer)
         let results = ResizeArray<ProjectModel>()
+        let failures = ResizeArray<string>()
         let pending = Queue<string>(initial)
         while pending.Count>0 do
             let path = pending.Dequeue()
             if seen.Add path then
-                let model = project path tfm configuration
-                results.Add model
-                for reference in model.references do
-                    if reference.EndsWith(".fsproj",StringComparison.OrdinalIgnoreCase) then pending.Enqueue reference
+                try
+                    let model = project path tfm configuration traceDirectory
+                    results.Add model
+                    for reference in model.references do
+                        if reference.EndsWith(".fsproj",StringComparison.OrdinalIgnoreCase) then pending.Enqueue reference
+                with error -> failures.Add($"Project {path}: {error.Message}")
         let selection=Json.str "solution" "" parameters
         let inputs=Seq.append (results |> Seq.collect (fun p -> p.inputs)) (if selection="" then Seq.empty else Seq.singleton(Paths.absolute root selection)) |> Seq.distinct |> Seq.toArray
         let shapeHashes=inputs |> Array.map Fingerprints.state
         let semanticInputs=Seq.append inputs (results |> Seq.collect(fun p -> p.assemblyReferences)) |> Seq.distinct |> Seq.toArray
-        {root=root;projects=results.ToArray();inputs=inputs;inputHashes=shapeHashes;projectInputHashes=shapeHashes;semanticInputHashes=semanticInputs |> Array.map Fingerprints.state;completeness="exact";diagnostics=[||]}
+        {root=root;projects=results.ToArray();inputs=inputs;inputHashes=shapeHashes;projectInputHashes=shapeHashes;semanticInputHashes=semanticInputs |> Array.map Fingerprints.state;completeness=(if failures.Count=0 then "exact" else "unavailable");diagnostics=failures.ToArray()}
+
+    let requireComplete (workspace:WorkspaceModel) =
+        if workspace.completeness<>"exact" then
+            failwith ("Incomplete project graph: "+String.concat "; " workspace.diagnostics)
+        workspace
