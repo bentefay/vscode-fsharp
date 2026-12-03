@@ -274,14 +274,21 @@ fn parse_impl(source: &str, signature: bool) -> ParsedFile {
     )));
     #[cfg(test)]
     crate::document_budget::profile_checkpoint("start");
-    let parsed = parse_impl_with_projection(source, signature, true, false);
+    let envelope = (!signature)
+        .then(|| crate::declaration_envelope::scan(source))
+        .flatten();
+    #[cfg(test)]
+    crate::document_budget::profile_checkpoint("file-module-envelope");
+    let mut parsed = parse_impl_with_projection(source, signature, true, false);
     #[cfg(test)]
     crate::document_budget::profile_checkpoint("complete");
     if let Some(reason) = crate::document_budget::reason() {
-        unavailable(source, reason)
-    } else {
-        parsed
+        parsed = unavailable(source, reason);
     }
+    // This separately completed proof survives a later body-analysis refusal.
+    // All ordinary declaration/reference consumers still see that refusal.
+    parsed.file_module_envelope = envelope;
+    parsed
 }
 fn parse_impl_with_projection(
     source: &str,
@@ -568,6 +575,7 @@ fn parse_impl_with_projection(
         .map(|(i, t)| (t.start, i))
         .collect();
     let parsed = ParsedFile {
+        file_module_envelope: None,
         partial_pattern_definitions: Vec::new(),
         partial_pattern_heads: Vec::new(),
         qualified_pattern_heads: Vec::new(),
@@ -808,6 +816,7 @@ impl Drop for TestRss {
 }
 fn unavailable(source: &str, reason: &str) -> ParsedFile {
     ParsedFile {
+        file_module_envelope: None,
         nominal_declarations: Vec::new(),
         lexical_computation_scopes: Vec::new(),
         lexical_operators: Vec::new(),
@@ -5928,7 +5937,7 @@ mod tests {
             let parsed = parse(&source);
             eprintln!(
                 "syntax-result {}",
-                serde_json::json!({"tokens":parsed.tokens.len(),"declarations":parsed.declarations.len(),"modules":parsed.modules.len(),"supported":parsed.supported,"reasons":parsed.reasons})
+                serde_json::json!({"tokens":parsed.tokens.len(),"declarations":parsed.declarations.len(),"modules":parsed.modules.len(),"supported":parsed.supported,"reasons":parsed.reasons,"fileModuleEnvelope":parsed.file_module_envelope})
             );
             if let Some(name) = entry["expectedDeclaration"]["name"].as_str() {
                 let declaration = parsed

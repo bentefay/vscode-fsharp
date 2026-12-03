@@ -131,6 +131,11 @@ struct ContextualExportFacts {
     declarations: Vec<(String, usize, String)>,
     auto_opens: Vec<String>,
     attributed_modules: Vec<(String, usize, String)>,
+    unknown_envelopes: Vec<(
+        String,
+        crate::declaration_envelope::FileModuleEnvelope,
+        String,
+    )>,
 }
 #[derive(Clone, Default)]
 pub struct ContextualExports {
@@ -1121,6 +1126,14 @@ impl Index {
                 };
                 self.counters.export_candidate_checks += 1;
                 let parsed = self.parsed_in(&path, context)?;
+                if parsed.tokens.is_empty() && !parsed.supported {
+                    if let Some(envelope) = parsed.file_module_envelope {
+                        facts
+                            .unknown_envelopes
+                            .push((path, envelope, parsed.reasons.join("; ")));
+                        continue;
+                    }
+                }
                 require_analysis(&path, &parsed)?;
                 for declaration in &parsed.declarations {
                     if declaration.top_level && declaration.name == name {
@@ -1185,6 +1198,11 @@ impl Index {
                         .sum::<usize>()
                     + facts.auto_opens.iter().map(|m| m.len() + 48).sum::<usize>()
                     + facts
+                        .unknown_envelopes
+                        .iter()
+                        .map(|(p, e, r)| p.len() + e.module.len() + r.len() + 128)
+                        .sum::<usize>()
+                    + facts
                         .attributed_modules
                         .iter()
                         .map(|(p, _, m)| p.len() + m.len() + 128)
@@ -1196,6 +1214,17 @@ impl Index {
             }
             facts
         };
+        // Shared leaf-name facts retain every unknown domain. Check the full
+        // requested module on every lookup, including hits in that shared cache.
+        for (path, envelope, reason) in &facts.unknown_envelopes {
+            if !envelope.excludes(module) {
+                return Err(AnalysisUnavailable {
+                    path: path.clone(),
+                    reason: reason.clone(),
+                }
+                .into());
+            }
+        }
         let mut modules = HashSet::from([module.to_string()]);
         let mut queue = vec![module.to_string()];
         while let Some(parent) = queue.pop() {
@@ -2678,6 +2707,88 @@ mod tests {
             before + 1,
             "Explicit force-index retries session refusals"
         );
+        drop(index);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn nominal_file_module_envelope_excludes_only_disjoint_exports() {
+        let dir = fixture_dir();
+        let target = dir.join("Target.fs").to_string_lossy().into_owned();
+        let wire = dir.join("Wire.fs").to_string_lossy().into_owned();
+        fs::write(&target, "module Domain.Target\nlet from value = value\n").unwrap();
+        let source = format!(
+            "module rec Wire.Target\n// Target from\nlet encode = 0{}\n",
+            " |> id".repeat(180)
+        );
+        fs::write(&wire, &source).unwrap();
+        let context = SourceContext::new("/A.fsproj", vec![], "", "", &[], true);
+        let instances = vec![
+            (target.clone(), context.clone()),
+            (wire.clone(), context.clone()),
+        ];
+        let mut index = Index::open(&dir.join("cache"), 1, 8 * 1024 * 1024).unwrap();
+        for path in [&target, &wire] {
+            index.sync_disk(path, true, false).unwrap();
+        }
+        assert!(!index.prepare_summary_in(&wire, &context, None).unwrap());
+        index.begin_request();
+        let exports = index
+            .exported_in("Domain.Target", "from", &instances)
+            .unwrap();
+        assert_eq!(exports.declarations.len(), 1);
+        let (path, token) = &exports.declarations[0];
+        assert_eq!(path, &target);
+        assert_eq!(
+            serde_json::to_value(index.parsed_in(path, &context).unwrap().tokens[*token].range())
+                .unwrap(),
+            serde_json::json!({"start":{"line":1,"character":4},"end":{"line":1,"character":8}})
+        );
+        assert!(
+            require_analysis(&wire, &index.parsed_in(&wire, &context).unwrap()).is_err(),
+            "Declaration containment never certifies occurrences or complete references"
+        );
+        assert!(
+            index
+                .exported_in("Wire.Target", "from", &instances)
+                .is_err(),
+            "The shared Target cache must retain the unknown domain"
+        );
+        index.end_request();
+        drop(index);
+        let mut index = Index::open(&dir.join("cache"), 1, 8 * 1024 * 1024).unwrap();
+        for path in [&target, &wire] {
+            index.sync_disk(path, true, false).unwrap();
+        }
+        assert_eq!(
+            index
+                .exported_in("Domain.Target", "from", &instances)
+                .unwrap()
+                .declarations
+                .len(),
+            1
+        );
+        assert!(index
+            .exported_in("Wire.Target", "from", &instances)
+            .is_err());
+        // An overlay changes the proved boundary and introduces a competing
+        // declaration. Neither the cached envelope nor export answer survives.
+        index.begin_request();
+        index
+            .materialize_overlay_in(
+                &wire,
+                "module Domain.Target\nlet from value = value\n",
+                &context,
+            )
+            .unwrap();
+        assert_eq!(
+            index
+                .exported_in("Domain.Target", "from", &instances)
+                .unwrap()
+                .declarations
+                .len(),
+            2
+        );
+        index.end_request();
         drop(index);
         fs::remove_dir_all(dir).unwrap();
     }

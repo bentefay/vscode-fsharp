@@ -462,6 +462,10 @@ pub struct NominalDeclaration {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ParsedFile {
+    /// Complete file-module containment only; the enclosed declarations and
+    /// occurrences can still be unavailable. Never a reference-completeness fact.
+    #[serde(default)]
+    pub file_module_envelope: Option<crate::declaration_envelope::FileModuleEnvelope>,
     #[serde(default)]
     pub partial_pattern_definitions: Vec<usize>,
     #[serde(default)]
@@ -977,6 +981,7 @@ pub fn parse(src: &str) -> ParsedFile {
         })
         .collect();
     ParsedFile {
+        file_module_envelope: None,
         partial_pattern_definitions: Vec::new(),
         partial_pattern_heads: Vec::new(),
         qualified_pattern_heads: Vec::new(),

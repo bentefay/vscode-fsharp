@@ -3,6 +3,7 @@ mod builtins;
 pub mod cancellation;
 mod candidate_ranking;
 pub mod context;
+mod declaration_envelope;
 pub mod decompiler;
 mod demand_observation;
 mod document_budget;
