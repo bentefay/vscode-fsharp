@@ -710,16 +710,63 @@ impl Model {
         let mut files = Vec::new();
         let mut seen = HashSet::new();
         let exact = value.get("completeness").and_then(Value::as_str) == Some("exact");
-        // An exported evaluation is a snapshot, not an authority independent of
-        // its build inputs. Validate once when the lazy model is loaded; live
-        // changes are then tracked by the workspace's input watchers.
         if exact {
             for project in &projects {
+                crate::cancellation::check()?;
                 anyhow::ensure!(
                     project.compiler_args.iter().all(|arg| modeled_compiler_argument(arg))
                         && project.files.iter().all(|file| explicit_source(Path::new(file))),
                     "Evaluated project includes an unmodeled compiler input: {}; prepare a project with explicit source arguments", project.path
                 );
+            }
+        }
+        for p in &mut projects {
+            crate::cancellation::check()?;
+            p.exact = exact;
+            p.path = normalize(&p.path);
+            for f in &mut p.files {
+                crate::cancellation::check()?;
+                *f = normalize(&*f);
+                if seen.insert(f.clone()) {
+                    files.push(f.clone())
+                }
+            }
+        }
+        let inputs = value
+            .get("inputs")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let model = Self {
+            root: root.into(),
+            projects,
+            files,
+            exact: value.get("completeness").and_then(Value::as_str) == Some("exact"),
+            diagnostics: Vec::new(),
+            validation_metrics: Default::default(),
+            inputs,
+        };
+        model.validate_evaluated_freshness(value, generation)?;
+        Ok(model)
+    }
+    // Replay live witnesses against an immutable, already constructed model.
+    // No source/project list is deserialized or normalized during publication.
+    fn validate_evaluated_freshness(
+        &self,
+        value: &Value,
+        generation: &mut crate::validation::Generation,
+    ) -> Result<()> {
+        // Replay every live dependency, even when static model construction
+        // was completed in a background job. Watchers then track adopted inputs.
+        if self.exact {
+            for project in &self.projects {
+                crate::cancellation::check()?;
+                crate::foreground::certificate_visit()?;
                 for binding in &project.reference_bindings {
                     crate::foreground::certificate_visit()?;
                     // Source-project identities do not depend on whether a
@@ -771,7 +818,7 @@ impl Model {
                 .into_iter()
                 .flatten()
                 .filter_map(Value::as_str)
-                .chain(projects.iter().map(|p| p.path.as_str()))
+                .chain(self.projects.iter().map(|p| p.path.as_str()))
             {
                 anyhow::ensure!(
                     fingerprints.contains_key(&normalize(path)),
@@ -779,9 +826,11 @@ impl Model {
                 );
             }
         }
-        if exact {
+        if self.exact {
             let mut validated = HashSet::new();
-            for project in &projects {
+            for project in &self.projects {
+                crate::cancellation::check()?;
+                crate::foreground::certificate_visit()?;
                 anyhow::ensure!(project.membership_reusable == Some(true),
                     "Evaluated project lacks reusable source-membership provenance: {}; prepare it again. {}",
                     project.path, project.membership_diagnostics.join("; "));
@@ -799,35 +848,7 @@ impl Model {
                 }
             }
         }
-        for p in &mut projects {
-            p.exact = exact;
-            p.path = normalize(&p.path);
-            for f in &mut p.files {
-                *f = normalize(&*f);
-                if seen.insert(f.clone()) {
-                    files.push(f.clone())
-                }
-            }
-        }
-        let inputs = value
-            .get("inputs")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok(Self {
-            root: root.into(),
-            projects,
-            files,
-            exact: value.get("completeness").and_then(Value::as_str) == Some("exact"),
-            diagnostics: Vec::new(),
-            validation_metrics: Default::default(),
-            inputs,
-        })
+        Ok(())
     }
     pub fn membership_roots(&self) -> Vec<(String, bool)> {
         let mut roots: HashMap<String, bool> = HashMap::new();

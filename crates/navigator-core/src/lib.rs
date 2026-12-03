@@ -4830,6 +4830,20 @@ mod integration_tests {
             let closed = ws.dispatch("navigation/definition", &cursor).unwrap();
             assert_eq!(closed["locations"], ready["locations"]);
             assert_eq!(ws.index.counters.helper_starts, 0);
+            fs::write(&manifest, format!("{model}\n")).unwrap();
+            let until = Instant::now() + std::time::Duration::from_secs(5);
+            while ws.model.exact && Instant::now() < until {
+                ws.drain_events().unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert!(
+                !ws.model.exact,
+                "Replacing the prepared manifest must invalidate an adopted model"
+            );
+            let stale = ws.dispatch("navigation/definition", &cursor).unwrap();
+            assert_ne!(stale["completeness"], "exact", "{stale}");
+            drop(ws);
+            fs::write(&manifest, model.to_string()).unwrap();
         }
         fs::remove_dir_all(root).unwrap();
     }

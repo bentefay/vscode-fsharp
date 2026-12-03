@@ -55,10 +55,10 @@ pub struct ValidationJob {
     consumed: bool,
 }
 pub struct ValidatedModel {
-    root: String,
     path: String,
     fingerprint: String,
     value: Value,
+    model: Model,
     generation: Generation,
     metrics: Metrics,
 }
@@ -136,7 +136,7 @@ impl ValidationJob {
                     let mut generation = Generation::default();
                     generation.verify_file(Path::new(&path), &fingerprint, false)?;
                     let result = Model::from_evaluated_with(&root, &value, &mut generation);
-                    generation.finish(result)?;
+                    let model = generation.finish(result)?;
                     generation.verify_file(Path::new(&path), &fingerprint, false)?;
                     worker_token.check()?;
                     ensure!(
@@ -150,10 +150,10 @@ impl ValidationJob {
                         ..Default::default()
                     };
                     Ok(ValidatedModel {
-                        root,
                         path,
                         fingerprint,
                         value,
+                        model,
                         generation,
                         metrics,
                     })
@@ -201,6 +201,14 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
     static JOB_TEST: Mutex<()> = Mutex::new(());
+    thread_local! {
+        static PUBLICATION_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+    }
+    pub(super) fn publication_checkpoint() {
+        if let Some(hook) = PUBLICATION_HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+    }
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {
@@ -277,6 +285,107 @@ mod tests {
         assert!(metrics.background.bytes_hashed > 0);
         assert_eq!(metrics.publication.bytes_hashed, 0);
         assert!(metrics.retained_digests <= 128);
+    }
+    #[test]
+    fn publication_retains_large_validated_models_without_rebuilding_foreground_entries() {
+        let _lock = JOB_TEST.lock().unwrap();
+        let fixture = Fixture::new();
+        let mut projects = Vec::new();
+        let mut inputs = Vec::new();
+        let mut hashes = Vec::new();
+        for (index, count) in [200, 200, 200, 138].into_iter().enumerate() {
+            let project = fixture.0.join(format!("Project{index}.fsproj"));
+            fs::write(&project, b"<Project/>").unwrap();
+            let files = (0..count)
+                .map(|file| fixture.0.join(format!("Source{index}_{file}.fs")))
+                .collect::<Vec<_>>();
+            let references = (0..if index == 0 { 3 } else { 2 })
+                .map(|reference| fixture.0.join(format!("Reference{reference}.fsproj")))
+                .collect::<Vec<_>>();
+            inputs.push(project.clone());
+            hashes.push(
+                json!({"path":project,"sha256":format!("{:x}",Sha256::digest(b"<Project/>"))}),
+            );
+            projects.push(json!({"path":project,"name":format!("Project{index}"),"files":files,"references":references,"membershipReusable":true,"environmentCertificate":crate::project::environment::empty_certificate()}));
+        }
+        let value = json!({"completeness":"exact","projects":projects,"inputs":inputs,"inputHashes":hashes});
+        let path = fixture.0.join("projects.json");
+        fs::write(&path, value.to_string()).unwrap();
+        // 738 source + 9 reference + 4 project entries reproduce the actual
+        // four-project publication failure independently of external inputs.
+        assert_eq!(
+            value["projects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| 1
+                    + p["files"].as_array().unwrap().len()
+                    + p["references"].as_array().unwrap().len())
+                .sum::<usize>(),
+            751
+        );
+        {
+            let _scope = crate::foreground::Scope::enter();
+            let error = Model::from_evaluated(fixture.0.to_str().unwrap(), &value).unwrap_err();
+            assert!(
+                error.is::<crate::foreground::Limit>(),
+                "The original construction allowance must not be raised or bypassed: {error:#}"
+            );
+        }
+        let ready = finish(&mut fixture.start(&path)).unwrap();
+        let scope = crate::foreground::Scope::enter();
+        let (model, _) = ready.revalidate().unwrap();
+        crate::foreground::check().unwrap();
+        drop(scope);
+        assert!(model.exact);
+        assert_eq!(model.projects.len(), 4);
+        assert_eq!(model.files.len(), 738);
+    }
+    #[test]
+    fn publication_replays_live_dependencies_after_its_first_manifest_check() {
+        let _lock = JOB_TEST.lock().unwrap();
+        let fixture = Fixture::new();
+        for changed in ["manifest", "input", "reference", "membership", "cancel"] {
+            let model_path = fixture.model();
+            let project = fixture.0.join("Project.fsproj");
+            fs::write(&project, b"<Project/>").unwrap();
+            let reference = fixture.0.join("optional.dll");
+            let _ = fs::remove_file(&reference);
+            let membership = fixture.0.join("membership");
+            let _ = fs::remove_dir_all(&membership);
+            fs::create_dir(&membership).unwrap();
+            let mut value: Value = serde_json::from_slice(&fs::read(&model_path).unwrap()).unwrap();
+            value["inputs"].as_array_mut().unwrap().push(json!(project));
+            value["inputHashes"].as_array_mut().unwrap().push(
+                json!({"path":project,"sha256":format!("{:x}",Sha256::digest(b"<Project/>"))}),
+            );
+            value["projects"] = json!([{"path":project,"name":"Project","files":[],"membershipReusable":true,"environmentCertificate":crate::project::environment::empty_certificate(),"referenceBindings":[{"path":reference,"exists":false,"isWorkspace":false}],"sourceMembership":[{"root":membership,"recursive":false,"extensions":["fs"],"entries":0,"sha256":format!("{:x}",Sha256::digest([]))}]}]);
+            fs::write(&model_path, value.to_string()).unwrap();
+            let ready = finish(&mut fixture.start(&model_path)).unwrap();
+            let target = match changed {
+                "manifest" => model_path,
+                "input" => fixture.0.join("input"),
+                "reference" => reference,
+                _ => membership.join("New.fs"),
+            };
+            let token = CancellationToken::new();
+            let hook_token = token.clone();
+            PUBLICATION_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    if changed == "cancel" {
+                        hook_token.cancel();
+                    } else {
+                        fs::write(target, b"changed during publication").unwrap();
+                    }
+                }))
+            });
+            let _cancel = token.enter();
+            let _budget = crate::foreground::Scope::enter();
+            assert!(
+                ready.revalidate().is_err(),
+                "{changed} must invalidate publication"
+            );
+        }
     }
     #[test]
     fn job_cancellation_deadline_and_input_bounds_never_publish() {
@@ -363,8 +472,12 @@ impl ValidatedModel {
         let started = Instant::now();
         self.generation
             .verify_file(Path::new(&self.path), &self.fingerprint, false)?;
-        let result = Model::from_evaluated_with(&self.root, &self.value, &mut self.generation);
-        let mut model = self.generation.finish(result)?;
+        #[cfg(test)]
+        tests::publication_checkpoint();
+        let result = self
+            .model
+            .validate_evaluated_freshness(&self.value, &mut self.generation);
+        self.generation.finish(result)?;
         self.generation
             .verify_file(Path::new(&self.path), &self.fingerprint, false)?;
         let current = self.generation.metrics();
@@ -378,7 +491,7 @@ impl ValidatedModel {
         };
         self.metrics.publication_micros = started.elapsed().as_micros() as u64;
         self.metrics.retained_digests = self.generation.retained_digests();
-        model.validation_metrics = current;
-        Ok((model, self.metrics))
+        self.model.validation_metrics = current;
+        Ok((self.model, self.metrics))
     }
 }
