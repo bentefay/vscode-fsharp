@@ -5266,7 +5266,7 @@ mod integration_tests {
         }
         // Once contextual summaries are warm, the normal fallback retains all
         // other files too; the saved origin subset must not replace this union.
-        assert_eq!(full.len(), 19);
+        assert_eq!(full.len(), 19, "closed={closed}; stats={}", ws.stats().unwrap());
         for i in 0..17 {
             let expected = json!({"uri":uri(root.join(format!("Other{i}.fs")).to_str().unwrap()),"range":{"start":{"line":1,"character":4},"end":{"line":1,"character":8}}});
             assert!(full.contains(&expected), "{closed}");

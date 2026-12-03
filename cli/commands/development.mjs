@@ -176,6 +176,11 @@ export class TestCommand extends Command {
     }
     if(this.layer==='unit') return check();
     if (this.layer === 'decompiler') { await buildDecompiler(); await exec('python3', ['semantic/Decompiler/test.py']); return; }
+    if (this.layer === 'native') { await exec('cargo', ['test', '--workspace', '--locked']); return; }
+    if (this.layer === 'candidate-budget') {
+      for (let attempt = 0; attempt < 10; attempt++) await exec('cargo', ['test', '--workspace', '--locked', 'ready_context_limit_', '--', '--nocapture']);
+      return;
+    }
     if (this.layer === 'document') { await exec('cargo', ['test', '--workspace', '--locked', 'document_']); return; }
     if (this.layer === 'document-review-positive') {
       await exec('cargo', ['test', '--workspace', '--locked', 'document_attributed_export_positive_review_oracles', '--', '--ignored']); return;
