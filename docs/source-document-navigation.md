@@ -62,6 +62,21 @@ remain explicitly incomplete.
 The shared document parse retains a 16 MiB operation-growth guard and a 100 ms
 parse budget; the combined document route rejects answers over 150 ms, including
 fallback and nested owner work. Rejected and cancelled attempts retain metrics.
+An operation-scoped cooperative budget now also covers shared extraction and
+binding scans: nested parses reuse 500,000 work units and the same 150 ms deadline.
+Before recursive extraction, an iterative tree walk enforces 50,000 syntax nodes
+and depth 64. Reference expansion stops immediately at its result/URI byte cap.
+These checks bound accepted work and stop loops cooperatively; they are not a
+hard scheduling or resident-memory guarantee.
+
+Class constructor, instance/static local and member binders take precedence over
+module values. Every class in a recursive type group has its own local lifetime.
+Nominal receiver annotations retain the actual type head, including postfix
+applications, separately from argument type tokens. Exception constructors enter
+the ordered value environment. Unknown attribute qualification removes conflicting
+older unqualified case/label exports. The two independent attributed-export
+positive oracles remain known navigation gaps; their safe-refusal regressions
+must not be reported as successful navigation.
 
 Provisional project contexts retain the existing exactness guard. Candidate
 inventory now includes nominal declaration heads as well as fields and values.

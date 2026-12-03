@@ -237,6 +237,7 @@ pub(super) fn query_with_metrics(
     metrics: &mut Metrics,
 ) -> anyhow::Result<Option<LocalAnswer>> {
     cancellation.check()?;
+    let _budget = crate::document_budget::Scope::enter();
     if snapshot.source.len() > 256 * 1024
         || snapshot
             .source
@@ -249,6 +250,9 @@ pub(super) fn query_with_metrics(
     metrics.parsed_bytes += snapshot.source.len();
     metrics.visited_nodes += parsed.tokens.len();
     cancellation.check()?;
+    if crate::document_budget::reason().is_some() {
+        return Ok(None);
+    }
     if let Some(operator) = parsed.lexical_operators.iter().find(|o| {
         std::iter::once(&o.declaration)
             .chain(o.uses.iter())
@@ -359,6 +363,9 @@ pub(super) fn query_with_metrics(
             let mut result = Vec::new();
             for (i, candidate) in parsed.tokens.iter().enumerate() {
                 cancellation.check()?;
+                if !crate::document_budget::spend(1) {
+                    return Ok(None);
+                }
                 if candidate.text != declaration.name
                     || candidate.start >= declaration.scope_end
                     || (candidate.start < declaration.visible_start && i != target)
@@ -374,12 +381,21 @@ pub(super) fn query_with_metrics(
                     && (include_declaration || i != target)
                 {
                     result.push(i);
+                    if result.len() > 4096
+                        || result.len().saturating_mul(snapshot.uri.len()) > 4 * 1024 * 1024
+                    {
+                        crate::document_budget::stop("document-result-budget");
+                        return Ok(None);
+                    }
                 }
             }
             result
         }
     };
-    if tokens.len() > 4096 || tokens.len().saturating_mul(snapshot.uri.len()) > 4 * 1024 * 1024 {
+    if crate::document_budget::reason().is_some()
+        || tokens.len() > 4096
+        || tokens.len().saturating_mul(snapshot.uri.len()) > 4 * 1024 * 1024
+    {
         return Ok(None);
     }
     let range = |i: usize| {
@@ -419,6 +435,72 @@ pub(super) fn query_with_metrics(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn document_extraction_rejects_excessive_depth_before_recursive_walks() {
+        let source = format!(
+            "module M\nlet result = {}1{}\n",
+            "(".repeat(200),
+            ")".repeat(200)
+        );
+        let parsed = crate::treesitter::parse_document(&source);
+        assert!(
+            !parsed.supported,
+            "deep shared extraction must stop before recursive walks"
+        );
+    }
+
+    #[test]
+    fn document_reference_lookup_stops_during_work_expansion() {
+        let mut source = String::from("module M\ntype Counter() =\n    let mutable value = 0\n");
+        for i in 0..1000 {
+            source.push_str(&format!("    let unrelated{i} = {i}\n"));
+        }
+        source.push_str("    member _.Read() =\n");
+        for _ in 0..1000 {
+            source.push_str("        value <- value + 1\n");
+        }
+        source.push_str("        value\n");
+        let _budget = crate::document_budget::Scope::enter();
+        let result = query(
+            Snapshot {
+                uri: "file:///Main.fs",
+                source: &source,
+                version: 1,
+                source_hash: "test",
+            },
+            Position {
+                line: 2,
+                character: 16,
+            },
+            Operation::References {
+                include_declaration: true,
+            },
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert!(result.is_none());
+        // Under concurrent test load parsing may reach its earlier 100 ms
+        // guard. The deterministic scan-budget test below covers lookup itself.
+    }
+
+    #[test]
+    fn document_binding_scan_observes_shared_remaining_work() {
+        let mut source = String::from("module M\ntype Counter() =\n");
+        for i in 0..200 {
+            source.push_str(&format!("    let value{i} = {i}\n"));
+        }
+        source.push_str("    member _.Read() = value199\n");
+        let parsed = crate::treesitter::parse_document(&source);
+        let token = parsed.token_at(202, 22).unwrap();
+        assert!(parsed.local_binding(token).is_some());
+        let _budget = crate::document_budget::Scope::enter();
+        assert!(crate::document_budget::spend(499_900));
+        assert!(parsed.local_binding(token).is_none());
+        assert_eq!(
+            crate::document_budget::reason(),
+            Some("document-work-budget")
+        );
+    }
     fn query(
         snapshot: Snapshot<'_>,
         at: Position,

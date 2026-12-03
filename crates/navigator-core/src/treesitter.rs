@@ -48,6 +48,9 @@ struct Extractor<'a> {
 }
 
 fn children(n: Node<'_>) -> Vec<Node<'_>> {
+    if !crate::document_budget::spend(n.named_child_count() + 1) {
+        return Vec::new();
+    }
     let mut c = n.walk();
     n.named_children(&mut c).collect()
 }
@@ -227,6 +230,9 @@ fn name(n: Node<'_>, s: &str) -> String {
         .join(".")
 }
 fn field_children<'a>(n: Node<'a>, field: &str) -> Vec<Node<'a>> {
+    if !crate::document_budget::spend(n.named_child_count() + 1) {
+        return Vec::new();
+    }
     let mut c = n.walk();
     n.children_by_field_name(field, &mut c).collect()
 }
@@ -243,7 +249,13 @@ pub fn parse_signature(source: &str) -> ParsedFile {
 /// workspace indexing raised the process baseline. Keep operation growth/time
 /// guards; the caller separately bounds source bytes and retained answers.
 pub(crate) fn parse_document(source: &str) -> ParsedFile {
-    parse_impl_with_projection(source, false, false, true)
+    let _budget = crate::document_budget::Scope::enter();
+    let parsed = parse_impl_with_projection(source, false, false, true);
+    if let Some(reason) = crate::document_budget::reason() {
+        unavailable(source, reason)
+    } else {
+        parsed
+    }
 }
 
 fn parse_impl(source: &str, signature: bool) -> ParsedFile {
@@ -302,6 +314,10 @@ fn parse_impl_with_projection(
     let mut checks = 0u32;
     let mut exhausted = None;
     let mut progress = |_: &tree_sitter::ParseState| {
+        if !crate::document_budget::spend(1) {
+            exhausted = Some("Document operation budget exhausted during parse");
+            return ControlFlow::Break(());
+        }
         if crate::cancellation::is_cancelled() {
             exhausted = Some("Syntax parse was cancelled");
             return ControlFlow::Break(());
@@ -334,6 +350,29 @@ fn parse_impl_with_projection(
         let reason = exhausted.unwrap_or("Syntax parser could not complete");
         return unavailable(source, reason);
     };
+    // Check depth iteratively before any recursive syntax helper sees the tree.
+    // This visits all children, including punctuation; no recovered subtree can
+    // bypass the bound. Other parser modes keep their existing guards.
+    if document {
+        let mut pending = vec![(tree.root_node(), 0usize)];
+        let mut nodes = 0usize;
+        while let Some((node, depth)) = pending.pop() {
+            nodes += 1;
+            if depth > 64 || nodes > 50_000 {
+                crate::document_budget::stop(if depth > 64 {
+                    "document-depth-budget"
+                } else {
+                    "document-node-budget"
+                });
+                return unavailable(source, "Document syntax depth/node budget exhausted");
+            }
+            if !crate::document_budget::spend(node.child_count() as usize + 1) {
+                return unavailable(source, "Document extraction budget exhausted");
+            }
+            let mut cursor = node.walk();
+            pending.extend(node.children(&mut cursor).map(|child| (child, depth + 1)));
+        }
+    }
     let mut lines = vec![0usize];
     for (i, b) in source.bytes().enumerate() {
         if b == b'\n' {
@@ -356,6 +395,9 @@ fn parse_impl_with_projection(
         !signature && projection.is_none() && !tree.root_node().has_error();
     let mut stack = vec![tree.root_node()];
     while let Some(n) = stack.pop() {
+        if !crate::document_budget::spend(1) {
+            return unavailable(source, "Document token budget exhausted");
+        }
         if crate::cancellation::is_cancelled() {
             return unavailable(source, "Syntax parse was cancelled");
         }
@@ -973,6 +1015,9 @@ impl Extractor<'_> {
         true
     }
     fn visit(&mut self, node: Node<'_>, ctx: &Context) {
+        if !crate::document_budget::spend(1) {
+            return;
+        }
         if crate::cancellation::is_cancelled() {
             return;
         }
@@ -1197,7 +1242,16 @@ impl Extractor<'_> {
                     );
                     return;
                 }
-                let end = if ctx.top { ctx.end } else { node.end_byte() };
+                // Class `static let` is wrapped in value_declaration rather
+                // than a continuation expression. Its domain is the owning
+                // class, just like an instance let, not its initializer wrapper.
+                let class_binding = node.kind() == "value_declaration"
+                    && node.parent().is_some_and(|p| p.kind() == "member_defn");
+                let end = if ctx.top || class_binding {
+                    ctx.end
+                } else {
+                    node.end_byte()
+                };
                 let inner = Context { end, ..ctx.clone() };
                 let recursive = defs.first().is_some_and(|d| {
                     let prefix = &self.source[d.start_byte()
@@ -1395,6 +1449,17 @@ impl Extractor<'_> {
                 "parameter",
                 false,
             ),
+            "anon_type_defn" => {
+                // Each type in a recursive `type ... and ...` group owns a
+                // separate constructor/class-local lifetime.
+                let next = Context {
+                    end: node.end_byte(),
+                    ..ctx.clone()
+                };
+                for child in children(node) {
+                    self.visit(child, &next);
+                }
+            }
             "class_as_reference" => {
                 for c in children(node) {
                     self.declaration(
@@ -2429,8 +2494,17 @@ impl Extractor<'_> {
             .filter(|i| self.parsed.tokens[*i].ident)
     }
     fn named_type(&self, node: Node<'_>) -> Option<(String, usize)> {
-        let first = identifier_descendants(node).into_iter().next()?;
-        Some((raw(node, self.source).trim().to_owned(), self.token(first)?))
+        // The first descendant can be a postfix argument (Inner in Inner Wrap).
+        // Preserve the full type shape but anchor it to its direct nominal head.
+        let last = if node.kind() == "type_argument" {
+            identifier_descendants(node).into_iter().last()?
+        } else {
+            let head = method_children(node)
+                .into_iter()
+                .find(|n| n.kind() == "long_identifier")?;
+            identifier_descendants(head).into_iter().last()?
+        };
+        Some((raw(node, self.source).trim().to_owned(), self.token(last)?))
     }
     fn simple_value_token(&self, node: Node<'_>) -> Option<usize> {
         if !matches!(
@@ -3273,6 +3347,9 @@ impl Extractor<'_> {
             self.parsed.declarations.iter().map(|d| d.token).collect();
         let mut stack = vec![root];
         while let Some(node) = stack.pop() {
+            if !crate::document_budget::spend(1) {
+                return;
+            }
             if crate::cancellation::is_cancelled() {
                 return;
             }

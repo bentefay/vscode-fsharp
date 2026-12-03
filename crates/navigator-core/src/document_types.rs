@@ -636,6 +636,16 @@ fn scope<'a>(
                                     exported.active_cases.remove(name);
                                 }
                             }
+                        } else {
+                            // Attribute resolution can change qualification.
+                            // Unknown export eligibility is never evidence that
+                            // an earlier same-spelled constructor remains visible.
+                            for name in owner.values.keys() {
+                                visible.values.remove(name);
+                                visible.active_cases.remove(name);
+                                exported.values.remove(name);
+                                exported.active_cases.remove(name);
+                            }
                         }
                     }
                     let owner = Rc::new(owner);
@@ -652,11 +662,50 @@ fn scope<'a>(
                                 exported.labels.insert(label.clone(), owner.clone());
                             }
                         }
+                    } else {
+                        for label in owner.fields.keys() {
+                            visible.labels.remove(label);
+                            exported.labels.remove(label);
+                        }
                     }
                     visible.owners.insert(name.clone(), owner.clone());
                     if public {
                         exported.owners.insert(name, owner);
                     }
+                }
+                if contains {
+                    let target = resolve(&visible, path, arity, role)?;
+                    if role != Role::Type && !lexical_root_clear(selected, target, work) {
+                        return None;
+                    }
+                    return Some((exported, Some(target)));
+                }
+            }
+            "exception_definition" => {
+                // An exception constructor participates in the value/pattern
+                // namespace in declaration order, including shadowing unions.
+                let named = item.child_by_field_name("exception_name")?;
+                let names = ids(named, work.source)?;
+                if names.len() != 1 {
+                    return None;
+                }
+                let head = if named.kind() == "identifier" {
+                    named
+                } else {
+                    children(named)[0]
+                };
+                let name = raw(head, work.source).to_owned();
+                if !self::name(&name) || children(item).iter().any(|n| n.kind() == "attributes") {
+                    return None;
+                }
+                visible.values.insert(name.clone(), head);
+                visible.active_cases.remove(&name);
+                exported.active_cases.remove(&name);
+                if !children(item)
+                    .iter()
+                    .any(|n| n.kind() == "access_modifier" && raw(*n, work.source) == "private")
+                {
+                    exported.values.insert(name, head);
                 }
                 if contains {
                     return Some((exported, resolve(&visible, path, arity, role)));

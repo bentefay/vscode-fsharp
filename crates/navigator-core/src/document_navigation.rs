@@ -368,6 +368,7 @@ impl DocumentNavigation {
             Operation::Definition
         };
         let mut metrics = local_lexical::Metrics::default();
+        let _budget = crate::document_budget::Scope::enter();
         let mut answer =
             local_lexical::query_with_metrics(snapshot, at, operation, token, &mut metrics);
         if matches!(&answer, Ok(None)) && metrics.outcome == Some("unsupported") {
@@ -392,6 +393,12 @@ impl DocumentNavigation {
         if answer.is_ok() && metrics.elapsed_micros > 150_000 {
             answer = Ok(None);
             metrics.outcome = Some("time-budget");
+        }
+        if let Some(reason) = crate::document_budget::reason() {
+            if answer.is_ok() {
+                answer = Ok(None);
+            }
+            metrics.outcome = Some(reason);
         }
         self.parsed_bytes += metrics.parsed_bytes as u64;
         self.visited_nodes += metrics.visited_nodes as u64;
@@ -450,6 +457,111 @@ mod tests {
     use crate::Workspace;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn document_independent_review_scope_safety() {
+        let cases: Value =
+            serde_json::from_str(include_str!("document_review_oracles.json")).unwrap();
+        let mut failures = Vec::new();
+        for case in cases.as_array().unwrap() {
+            let source = overlay(case["source"].as_str().unwrap().into());
+            let references = case["operation"] == "references";
+            let result = DocumentNavigation::default()
+                .query(
+                    &source,
+                    Position {
+                        line: case["query"]["line"].as_u64().unwrap() as u32,
+                        character: case["query"]["character"].as_u64().unwrap() as u32,
+                    },
+                    references,
+                    references,
+                    &CancellationToken::new(),
+                )
+                .unwrap();
+            let actual = result
+                .as_ref()
+                .and_then(|r| r["locations"].as_array())
+                .map(|ls| ls.iter().map(|l| l["range"].clone()).collect::<Vec<_>>());
+            let expected = if references {
+                case["expectedReferenceRanges"].as_array().unwrap().clone()
+            } else {
+                vec![case["expectedRange"].clone()]
+            };
+            // These are safety assertions, not positive navigation passes.
+            // Their positive target oracles remain separately failing/ignored.
+            if case["id"].as_str().unwrap().starts_with("attributed-") {
+                assert!(
+                    actual.is_none(),
+                    "unknown qualification must not retain an older export"
+                );
+                continue;
+            }
+            if actual.as_ref() != Some(&expected) {
+                failures.push(format!(
+                    "{}: expected {:?}, got {:?}",
+                    case["id"], expected, actual
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn document_type_body_lexical_precedence_controls() {
+        for marked in [
+            "module M\nlet value = 0\ntype C() =\n    member _.Read(«value»:int) = §value\n",
+            "module M\nlet self = 0\ntype C() =\n    member «self».Read() = §self\n",
+            "module M\nlet self = 0\ntype C() as «self» =\n    member _.Read() = §self\n",
+            "module M\nlet value = 0\ntype C() =\n    static let «value» = 1\n    static member Read() = §value\n",
+            "module M\ntype Inner = { Value:int }\ntype Wrap<'T> = { «Value»:'T }\nlet read (item:Wrap<Inner>) = item.§Value\n",
+        ] {
+            let mut source = String::new();
+            let mut query = 0;
+            let mut start = 0;
+            let mut end = 0;
+            for ch in marked.chars() {
+                match ch { '§' => query=source.len(), '«' => start=source.len(), '»' => end=source.len(), _ => source.push(ch) }
+            }
+            let position = |offset: usize| {
+                let prefix=&source[..offset];
+                Position { line: prefix.bytes().filter(|b| *b==b'\n').count() as u32,
+                    character: prefix.rsplit('\n').next().unwrap().encode_utf16().count() as u32 }
+            };
+            let expected=json!({"start":position(start),"end":position(end)});
+            let at=position(query);
+            let result=DocumentNavigation::default().query(&overlay(source),at,false,false,&CancellationToken::new()).unwrap().expect(marked);
+            assert_eq!(result["locations"][0]["range"], expected, "{marked}");
+        }
+    }
+
+    #[test]
+    #[ignore = "Known navigation gap: attribute identity/qualification needs contextual evidence"]
+    fn document_attributed_export_positive_review_oracles() {
+        let cases: Value =
+            serde_json::from_str(include_str!("document_review_oracles.json")).unwrap();
+        for case in cases
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["id"].as_str().unwrap().starts_with("attributed-"))
+        {
+            let source = overlay(case["source"].as_str().unwrap().into());
+            let answer = DocumentNavigation::default()
+                .query(
+                    &source,
+                    Position {
+                        line: case["query"]["line"].as_u64().unwrap() as u32,
+                        character: case["query"]["character"].as_u64().unwrap() as u32,
+                    },
+                    false,
+                    false,
+                    &CancellationToken::new(),
+                )
+                .unwrap()
+                .expect("positive attributed export oracle");
+            assert_eq!(answer["locations"][0]["range"], case["expectedRange"]);
+        }
+    }
 
     #[test]
     fn document_record_parameter_definition_uses_shared_scope() {

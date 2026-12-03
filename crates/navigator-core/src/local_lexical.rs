@@ -10,7 +10,7 @@ use std::{
 };
 use tree_sitter::{Node, ParseOptions, Parser};
 
-pub const PROOF_VERSION: &str = "document-local-lexical-binder-v7";
+pub const PROOF_VERSION: &str = "document-local-lexical-binder-v8";
 pub const PARSER_FINGERPRINT: &str = "tree-sitter-fsharp-0.3.13:00943a441bd59446ed9d321f3e0e09402ec3069c623890fc0b1893717d001302:abi15";
 const MAX_SOURCE_BYTES: usize = 256 * 1024;
 const MAX_NODES: usize = 50_000;
@@ -416,6 +416,10 @@ struct Work<'a, 'm> {
 }
 impl Work<'_, '_> {
     fn step(&mut self, depth: usize) -> bool {
+        if !crate::document_budget::spend(1) {
+            self.metrics.outcome = crate::document_budget::reason();
+            return false;
+        }
         self.metrics.visited_nodes += 1;
         let reason = work_stop_reason(
             depth,

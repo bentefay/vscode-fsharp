@@ -1011,6 +1011,9 @@ pub fn parse(src: &str) -> ParsedFile {
 impl ParsedFile {
     /// Parse uncertainty is local: unrelated declarations remain queryable.
     pub fn binding_supported(&self, token: usize) -> bool {
+        if !crate::document_budget::spend(self.uncertain.len() + 1) {
+            return false;
+        }
         self.tokens.get(token).is_some_and(|t| {
             !(token > 0
                 && self.tokens[token - 1].text == "."
@@ -1024,6 +1027,9 @@ impl ParsedFile {
         })
     }
     pub fn references_supported(&self, d: &Declaration) -> bool {
+        if !crate::document_budget::spend(self.uncertain.len() + 1) {
+            return false;
+        }
         let start = self.tokens[d.token].start.min(d.visible_start);
         !self.uncertain.iter().any(|u| {
             u.start < d.scope_end
@@ -1056,7 +1062,10 @@ impl ParsedFile {
             })
     }
     pub fn declaration_at(&self, token: usize) -> Option<&Declaration> {
-        self.declarations.iter().find(|d| d.token == token)
+        self.declarations
+            .iter()
+            .take_while(|_| crate::document_budget::spend(1))
+            .find(|d| d.token == token)
     }
     /// An argument name has lexical identity only when the head is known to
     /// be a source function value. A matching parameter name or lowercase
@@ -1091,6 +1100,17 @@ impl ParsedFile {
     }
 
     pub(crate) fn uncontested_application_binding(&self, head: usize, d: &Declaration) -> bool {
+        if !crate::document_budget::spend(
+            self.opens.len()
+                + self.attributes.len()
+                + self.owned_types.len()
+                + self.pattern_declarations.len()
+                + self.potential_bindings.len()
+                + self.uncertain.len()
+                + 1,
+        ) {
+            return false;
+        }
         let t = &self.tokens[head];
         let is_name = |name: &str| name == t.text;
         let after = self.tokens[d.token].start;
@@ -1145,6 +1165,7 @@ impl ParsedFile {
         }
         self.declarations
             .iter()
+            .take_while(|_| crate::document_budget::spend(1))
             .filter(|d| d.name == t.text && d.visible_start <= t.start && t.start < d.scope_end)
             .max_by_key(|d| (d.depth, d.visible_start, self.tokens[d.token].start))
     }

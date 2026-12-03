@@ -1,0 +1,179 @@
+[
+  {
+    "id": "attributed-union",
+    "source": "module M\ntype A = | Hit\n[<Struct>]\ntype B = | Hit\nlet result = Hit\n",
+    "query": {
+      "line": 4,
+      "character": 13
+    },
+    "expectedRange": {
+      "start": {
+        "line": 3,
+        "character": 11
+      },
+      "end": {
+        "line": 3,
+        "character": 14
+      }
+    },
+    "status": "static-unexecuted"
+  },
+  {
+    "id": "attributed-record",
+    "source": "module M\ntype A = { Value:int }\n[<Struct>]\ntype B = { Value:int }\nlet result = { Value = 1 }\n",
+    "query": {
+      "line": 4,
+      "character": 15
+    },
+    "expectedRange": {
+      "start": {
+        "line": 3,
+        "character": 11
+      },
+      "end": {
+        "line": 3,
+        "character": 16
+      }
+    },
+    "status": "static-unexecuted"
+  },
+  {
+    "id": "postfix-record-owner",
+    "source": "module M\ntype Inner = { Value:int }\ntype Wrap<'T> = { Value:'T }\nlet read (item:Inner Wrap) = item.Value\n",
+    "query": {
+      "line": 3,
+      "character": 34
+    },
+    "expectedRange": {
+      "start": {
+        "line": 2,
+        "character": 18
+      },
+      "end": {
+        "line": 2,
+        "character": 23
+      }
+    },
+    "status": "static-unexecuted"
+  },
+  {
+    "id": "recursive-class-scope",
+    "source": "module M\nlet value = 1\ntype A(value:int) =\n    member _.Value = value\nand B() =\n    member _.Value = value\n",
+    "query": {
+      "line": 5,
+      "character": 21
+    },
+    "expectedRange": {
+      "start": {
+        "line": 1,
+        "character": 4
+      },
+      "end": {
+        "line": 1,
+        "character": 9
+      }
+    },
+    "status": "static-unexecuted",
+    "note": "Definition can be masked by nominal route returning correct module outer; primary-constructor lifetime remains overbroad statically; reference variant below exposes class-local scope directly."
+  },
+  {
+    "id": "class-body-outer-shadow",
+    "source": "module M\nlet value = 1\ntype Counter(value:int) =\n    let mutable value = value\n    member _.Read() = value\n",
+    "query": {
+      "line": 4,
+      "character": 22
+    },
+    "expectedRange": {
+      "start": {
+        "line": 3,
+        "character": 16
+      },
+      "end": {
+        "line": 3,
+        "character": 21
+      }
+    },
+    "status": "static-unexecuted"
+  },
+  {
+    "id": "class-constructor-outer-shadow",
+    "source": "module M\nlet value = 1\ntype Counter(value:int) =\n    member _.Read() = value\n",
+    "query": {
+      "line": 3,
+      "character": 22
+    },
+    "expectedRange": {
+      "start": {
+        "line": 2,
+        "character": 13
+      },
+      "end": {
+        "line": 2,
+        "character": 18
+      }
+    },
+    "status": "static-unexecuted"
+  },
+  {
+    "id": "exception-shadow",
+    "source": "module M\ntype U = | Hit of int\nexception Hit of int\nlet result = Hit 1\n",
+    "query": {
+      "line": 3,
+      "character": 13
+    },
+    "expectedRange": {
+      "start": {
+        "line": 2,
+        "character": 10
+      },
+      "end": {
+        "line": 2,
+        "character": 13
+      }
+    },
+    "status": "static-unexecuted"
+  },
+  {
+    "id": "recursive-class-reference-domain",
+    "source": "module M\nlet value = 1\ntype A() =\n    let value = 2\n    member _.Value = value\nand B() =\n    member _.Value = value\n",
+    "query": {
+      "line": 4,
+      "character": 21
+    },
+    "expectedRange": {
+      "start": {
+        "line": 3,
+        "character": 8
+      },
+      "end": {
+        "line": 3,
+        "character": 13
+      }
+    },
+    "status": "static-unexecuted",
+    "operation": "references",
+    "includeDeclaration": true,
+    "expectedReferenceRanges": [
+      {
+        "start": {
+          "line": 3,
+          "character": 8
+        },
+        "end": {
+          "line": 3,
+          "character": 13
+        }
+      },
+      {
+        "start": {
+          "line": 4,
+          "character": 21
+        },
+        "end": {
+          "line": 4,
+          "character": 26
+        }
+      }
+    ]
+  }
+]

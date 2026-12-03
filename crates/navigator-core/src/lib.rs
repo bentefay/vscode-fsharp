@@ -5,6 +5,7 @@ mod candidate_ranking;
 pub mod context;
 pub mod decompiler;
 mod demand_observation;
+mod document_budget;
 mod document_navigation;
 mod foreground;
 mod helper;
