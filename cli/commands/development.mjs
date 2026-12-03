@@ -165,6 +165,12 @@ export class TestCommand extends Command {
       await projectImportFeasibility();
       return;
     }
+    if(this.layer==='project-import-headers') {
+      for (const key of ['FSHARP_CONTEXT_OUTPUT', 'FSHARP_CONTEXT_FIXTURE', 'FSHARP_CONTEXT_HELPER']) if (!process.env[key]) throw new Error(`${key} is required for authored project import headers.`);
+      const { projectImportHeaders } = await import('../lib/project-import-headers.mjs');
+      await projectImportHeaders();
+      return;
+    }
     if(this.layer==='project-reference-relevance') {
       for (const key of ['FSHARP_CONTEXT_OUTPUT', 'FSHARP_CONTEXT_FIXTURE', 'FSHARP_CONTEXT_HELPER']) if (!process.env[key]) throw new Error(`${key} is required for evaluated project-reference relevance controls.`);
       await exec('python3', ['semantic/tests/project_reference_relevance.py'], {timeout: 300000});

@@ -2,10 +2,11 @@ import { Command, Option } from 'clipanion';
 import { access, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { exec, root } from '../lib/process.mjs';
+import { exportProjectEnvironments } from '../lib/project-environments.mjs';
 
 const absolute = file => path.resolve(process.env.FN_INVOCATION_CWD || root, file);
 function scopedEnvironment(artifact) {
-  return artifact.schemaVersion === 3 && artifact.kind === 'builtin-environment'
+  return [3, 4].includes(artifact.schemaVersion) && artifact.kind === 'builtin-environment'
     && artifact.environmentCoverageVersion === 1 && artifact.certificateScope === 'scoped-external-declaration-inventory-v1'
     && artifact.completeness === 'partial' && Array.isArray(artifact.unknownDomains)
     && artifact.unknownDomains.length > 0 && artifact.unknownDomains.length <= 256;
@@ -27,7 +28,9 @@ async function requireMetadataContract(artifact) {
     && producer.compilerProfile?.assemblyIdentity === 'FSharp.Compiler.Service, Version=43.12.400.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a'
     && producer.compilerProfile?.informationalVersion === '43.12.400-servicing.26379.115+14fbf8d5271c98133561eb55185fdb05b286f578';
   const components = { declarations: 2, typeNames: 1, scopeNames: 1, termNames: 1, xmlDocumentation: 2, xmlSelection: 1, callables: 1 };
-  if ((artifact.schemaVersion !== 2 && !scopedEnvironment(artifact)) || artifact.metadataCertificateVersion !== 1 || producer?.contract !== 'fsharp-navigator.binary-facts' || producer.algorithmId !== 'binary-facts-v2'
+  const projectEnvironment = artifact.schemaVersion === 4 && artifact.kind === 'builtin-environment'
+    && artifact.importContextVersion === 1 && artifact.importContext;
+  if ((artifact.schemaVersion !== 2 && !scopedEnvironment(artifact) && !projectEnvironment) || artifact.metadataCertificateVersion !== 1 || producer?.contract !== 'fsharp-navigator.binary-facts' || producer.algorithmId !== 'binary-facts-v2'
       || !(legacy || nix)
       || Object.entries(components).some(([key,value]) => producer.componentVersions?.[key] !== value)
       || Object.keys(producer.componentVersions || {}).length !== Object.keys(components).length
@@ -121,12 +124,12 @@ async function helperPath(override) {
   }
   return file;
 }
-async function request(helper, method, params, timeout, metrics) {
-  const measurement = metrics ? { method } : undefined;
+async function request(helper, method, params, timeout, metrics, context = {}) {
+  const measurement = metrics ? { method, ...context } : undefined;
   let output;
   try {
   output = await exec(process.env.FSHARP_NAVIGATOR_DOTNET || 'dotnet', [helper, '--once'], {
-    capture: true, timeout, measurement,
+    capture: true, timeout, measurement, cancelOnSignal: true,
     input: JSON.stringify({ id: 1, method, params }) + '\n',
     env: { ...process.env, MSBUILDDISABLENODEREUSE: '1', DOTNET_CLI_USE_MSBUILD_SERVER: '0', DOTNET_NOLOGO: '1' },
   });
@@ -203,7 +206,7 @@ async function exportEnvironment(helper, model, timeout, metrics, filename) {
     && environment.typeNameInventory === 'all-external-type-declarations'
     && environment.scopeNameInventory === 'all-external-namespace-and-module-declarations'
     && environment.termNameInventory === 'all-external-expression-bindings';
-  const scoped = scopedEnvironment(environment) && environment.typeNameInventory === 'known-external-type-declarations'
+  const scoped = environment.schemaVersion === 3 && scopedEnvironment(environment) && environment.typeNameInventory === 'known-external-type-declarations'
     && environment.scopeNameInventory === 'known-external-namespace-and-module-declarations'
     && environment.termNameInventory === 'known-external-expression-bindings';
   if (environment.factsVersion !== 2 || !(complete || scoped)) throw new Error('Helper did not certify supported selected import-environment coverage.');
@@ -211,6 +214,34 @@ async function exportEnvironment(helper, model, timeout, metrics, filename) {
   requireEnvironmentCoverage(environment, model);
   await writeJson(filename, environment);
   return environment;
+}
+async function exportProjectContexts(helper, model, modelFile, timeout, metrics, filename, backend) {
+  requireCompleteGraph(model);
+  representedAssemblies(model);
+  return exportProjectEnvironments({model, modelFile, timeout, filename, writeJson,
+    request: (params, remaining, project) => request(helper, 'metadata/environment', params, remaining, metrics, {projectPath: project.path}),
+    validateContract: async environment => {
+      const exact = environment.completeness === 'exact' && environment.typeNameInventory === 'all-external-type-declarations'
+        && environment.scopeNameInventory === 'all-external-namespace-and-module-declarations'
+        && environment.termNameInventory === 'all-external-expression-bindings' && environment.unknownDomains === undefined;
+      const partial = scopedEnvironment(environment) && environment.typeNameInventory === 'known-external-type-declarations'
+        && environment.scopeNameInventory === 'known-external-namespace-and-module-declarations'
+        && environment.termNameInventory === 'known-external-expression-bindings';
+      if (environment.factsVersion !== 2 || !(exact || partial)) throw new Error('Unsupported project import inventory coverage.');
+      await requireMetadataContract(environment);
+    },
+    validateCoverage: requireEnvironmentCoverage,
+    prepareNative: (input, output, remaining, project) => prepareNative('environment', input, output, backend, metrics, remaining, {projectPath: project.path}),
+    validateIndex: async (index, remaining) => {
+      const executable = backend ? absolute(backend) : path.join(root, 'target/release/fsharp-navigator');
+      const measurement = metrics ? {method: 'native/validate-environments'} : undefined;
+      let text;
+      try { text = await exec(executable, ['metadata', 'validate-environments', index], {capture: true, measurement, timeout: remaining, cancelOnSignal: true}); }
+      finally { if (metrics) { metrics.phases.push(measurement); await writeJson(metrics.file, {schemaVersion: 1, phases: metrics.phases, note: 'Explicit project imports and native validation; sampled process trees are not memory bounds.'}); } }
+      const receipt = JSON.parse(text.trim());
+      if (receipt.validated !== true || receipt.contexts !== model.projects.length) throw new Error('Native engine did not validate every project import context.');
+    },
+  });
 }
 async function exportSharedExperiment(helper, model, selected, timeout, metrics, output, memoryMb) {
   const owned = representedAssemblies(model);
@@ -235,12 +266,12 @@ async function exportSharedExperiment(helper, model, selected, timeout, metrics,
   requireEnvironmentCoverage(environment, model);
   return { ...result, environment };
 }
-async function prepareNative(kind, input, output, backend, metrics) {
+async function prepareNative(kind, input, output, backend, metrics, timeout = 300000, context = {}) {
   const executable = backend ? absolute(backend) : path.join(root, 'target/release/fsharp-navigator');
   try { await access(executable); } catch { throw new Error('Build the current native engine with cli/bin/run build, or supply --backend.'); }
-  const measurement = metrics ? { method: `native/prepare/${kind}` } : undefined;
+  const measurement = metrics ? { method: `native/prepare/${kind}`, ...context } : undefined;
   let text;
-  try { text = await exec(executable, ['metadata', 'prepare', kind, absolute(input), absolute(output)], { capture: true, measurement, timeout: 300000 }); }
+  try { text = await exec(executable, ['metadata', 'prepare', kind, absolute(input), absolute(output)], { capture: true, measurement, timeout, cancelOnSignal: true }); }
   finally { if (metrics) { metrics.phases.push(measurement); await writeJson(metrics.file, { schemaVersion: 1, phases: metrics.phases, note: 'Explicit helper and native preparation; sampling adds overhead and can miss brief peaks. No query-time compiler.' }); } }
   return JSON.parse(text.trim());
 }
@@ -301,9 +332,19 @@ export class EnvironmentExportCommand extends ProjectOptions {
   static paths = [['libraries', 'environment']];
   output = Option.String('--output', { required: true });
   model = Option.String('--model');
+  projectContexts = Option.Boolean('--project-contexts', false);
+  nativeIndex = Option.Boolean('--native-index', false);
+  backend = Option.String('--backend');
   async execute() {
+    if (this.projectContexts && (!this.nativeIndex || !this.model)) throw new Error('Project contexts require --model and --native-index.');
+    if (!this.projectContexts && (this.nativeIndex || this.backend)) throw new Error('--native-index and --backend require --project-contexts for environment export.');
     const { helper, params, timeout, metrics } = await this.helperContext();
     const model = this.model ? JSON.parse(await readFile(absolute(this.model), 'utf8')) : await request(helper, 'workspace/evaluate', params, timeout, metrics);
+    if (this.projectContexts) {
+      const result = await exportProjectContexts(helper, model, absolute(this.model), timeout, metrics, absolute(this.output), this.backend);
+      console.log(JSON.stringify(result, null, 2));
+      return;
+    }
     const environment = await exportEnvironment(helper, model, timeout, metrics, absolute(this.output));
     console.log(`Exported ${environment.visitedEntities} external declarations (${environment.completeness}; ${environment.unknownDomains?.length || 0} unknown provider domains): ${absolute(this.output)}`);
   }
@@ -317,8 +358,12 @@ export class PrepareCommand extends ProjectOptions {
   backend = Option.String('--backend');
   sharedContext = Option.Boolean('--experimental-shared-context', false);
   sharedMemoryMb = Option.String('--shared-context-max-mb', '512');
+  projectContexts = Option.Boolean('--project-contexts', false);
   async execute() {
     if (this.backend && !this.nativeIndex) throw new Error('--backend requires --native-index.');
+    if (this.projectContexts && (!this.nativeIndex || this.sharedContext || this.semantic || this.assemblies.length)) {
+      throw new Error('Project contexts require --native-index and independent metadata imports; catalog selection, shared preparation and semantic snapshots are unsupported.');
+    }
     if (process.env.FN_DEVENV === '1') console.error('Nix preparation validates the pinned implementation, loader and locale witnesses. Unsupported project or reference contexts cannot generate editor settings. See nix/README.md.');
     const output = absolute(this.output);
     if (this.sharedContext && (!Number.isSafeInteger(Number(this.sharedMemoryMb)) || Number(this.sharedMemoryMb) < 32 || Number(this.sharedMemoryMb) > 4096)) throw new Error('--shared-context-max-mb must be an integer from 32 to 4096.');
@@ -334,6 +379,15 @@ export class PrepareCommand extends ProjectOptions {
     requireCompleteGraph(model);
     const unsupported = model.projects.filter(project => project.membershipReusable !== true || project.environmentCertificate?.version !== 4 || project.environmentCertificate?.contract !== 'dotnet-msbuild-observed-v4');
     if (unsupported.length) throw new Error(`Project preparation cannot certify reusable source order: ${preparationDiagnostics(unsupported)}. No editor settings were generated. Review all diagnostics in ${modelFile} for ${unsupported.map(project => project.path).join(', ')}.`);
+    if (this.projectContexts) {
+      const environmentFile = path.join(output, 'project-environments.json');
+      const result = await exportProjectContexts(helper, model, modelFile, timeout, metrics, environmentFile, this.backend);
+      const settings = {'fsharpNavigator.mode': 'indexed', 'fsharpNavigator.evaluatedModelPath': modelFile, 'fsharpNavigator.builtinEnvironmentPath': environmentFile};
+      await writeJson(path.join(output, 'settings.json'), settings);
+      console.log(JSON.stringify({output, projects: result.contextCount, catalogCoverage: result.catalogCoverage,
+        report: result.reportFile, settings, preparation: 'explicit one-shot project imports; indexed navigation starts no compiler'}, null, 2));
+      return;
+    }
     let catalogFile = path.join(output, 'libraries.json');
     let environmentFile = path.join(output, 'builtins.json');
     let catalog;

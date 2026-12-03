@@ -197,7 +197,7 @@ module Evaluation =
         let projects=results |> Seq.map(fun project ->
             let foreign=project.workspaceAssemblyReferences |> Array.filter(represented.Contains >> not)
             {project with
-                workspaceAssemblyReferences=project.workspaceAssemblyReferences |> Array.filter represented.Contains
+                workspaceAssemblyReferences=Array.append project.assemblyReferences project.sourceAssemblyPaths |> Array.filter represented.Contains |> Array.distinct
                 referenceBindings=project.referenceBindings |> Array.map(fun binding -> {binding with isWorkspace=represented.Contains binding.path})
                 inputs=Array.append project.inputs foreign |> Array.distinct}) |> Seq.toArray
         let selection=Json.str "solution" "" parameters

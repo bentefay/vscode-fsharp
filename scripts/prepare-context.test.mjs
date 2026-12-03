@@ -3,10 +3,112 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createHash } from 'node:crypto';
+import { exportProjectEnvironments, defaultImportNames } from '../cli/lib/project-environments.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+function scopedFixture(t, mutate) {
+  const f = fixture(t, {});
+  const a = path.join(f.directory, 'a.dll'), b = path.join(f.directory, 'b.dll');
+  writeFileSync(a, 'same identity, first exports'); writeFileSync(b, 'same identity, different exports');
+  const absent = path.join(f.directory, 'Source.dll');
+  const model = {projects: [a, b].map((image, i) => ({path: path.join(f.directory, `${i}.fsproj`), targetFramework: 'net10.0', configuration: 'Debug',
+    compilerArgs: [`-r:${image}`, `-r:${absent}`], assemblyReferences: [image, absent], workspaceAssemblyReferences: [absent],
+    referenceBindings: [{path: image, isWorkspace: false}, {path: absent, isWorkspace: true}]}))};
+  writeFileSync(f.modelPath, JSON.stringify(model));
+  const requests = [];
+  const options = {model, modelFile: f.modelPath, filename: path.join(f.directory, 'generation/index.json'), timeout: 10000,
+    writeJson: async (file, value) => writeFileSync(file, JSON.stringify(value)),
+    request: async (params, timeout, project) => {
+      requests.push(params); assert(timeout > 0 && timeout <= 10000);
+      const value = {schemaVersion: 4, importContextVersion: 1, importContext: params.importContext, completeness: 'exact'};
+      mutate?.({params, project, value, f});
+      writeFileSync(params.outputPath, JSON.stringify(value));
+      return {outputPath: params.outputPath};
+    }, validateContract: async () => {}, validateCoverage: () => {},
+    prepareNative: async (input, output) => writeFileSync(output, readFileSync(input)),
+    validateIndex: async () => {},
+  };
+  return {...f, options, requests, absent};
+}
+
+test('scoped publication keeps distinct ordered requests and binds every child byte generation', async t => {
+  const f = scopedFixture(t);
+  const result = await exportProjectEnvironments(f.options);
+  assert.equal(result.contextCount, 2);
+  assert.equal(f.requests.length, 2, 'Separate contexts must not be merged by assembly identity');
+  for (const [i, request] of f.requests.entries()) {
+    assert.deepEqual(request.referencePaths, [f.options.model.projects[i].assemblyReferences[0]]);
+    assert.deepEqual(request.importContext.requestedReferencePaths, f.options.model.projects[i].assemblyReferences);
+    assert.deepEqual(request.importContext.sourceExcludedAssemblyPaths, [f.absent]);
+    assert.deepEqual(request.importContext.requestedNames, defaultImportNames);
+  }
+  const index = JSON.parse(readFileSync(f.options.filename));
+  for (const row of index.contexts) {
+    const bytes = readFileSync(path.join(path.dirname(f.options.filename), row.environmentPath));
+    assert.equal(row.environmentSha256, createHash('sha256').update(bytes).digest('hex'));
+  }
+  assert.match(result.catalogCoverage, /unavailable/);
+});
+
+test('a mismatched child records each project failure and publishes no index', async t => {
+  const f = scopedFixture(t, ({value}) => { value.importContext = {...value.importContext, requestedNames: ['Tag']}; });
+  await assert.rejects(exportProjectEnvironments(f.options), /exact project import request/);
+  assert.equal(f.requests.length, 2, 'Both project-specific failures must be recorded');
+  assert.equal(existsSync(f.options.filename), false);
+});
+
+test('a model changed during imports cannot publish its completed children', async t => {
+  const f = scopedFixture(t, ({f}) => writeFileSync(f.modelPath, '{"changed":true}'));
+  await assert.rejects(exportProjectEnvironments(f.options), /Project import preparation failed/);
+  assert.equal(existsSync(f.options.filename), false);
+});
+
+test('native index rejection fails scoped publication after individually prepared children', async t => {
+  const f = scopedFixture(t);
+  f.options.validateIndex = async () => { throw new Error('Native child applicability rejected'); };
+  await assert.rejects(exportProjectEnvironments(f.options), /Native child applicability rejected/);
+  assert.equal(f.requests.length, 2);
+});
+
+test('cancelled imports record remaining projects without starting another helper', async t => {
+  const f = scopedFixture(t);
+  let requests = 0;
+  f.options.request = async () => { requests++; throw Object.assign(new Error('cancelled'), {cancelled: true}); };
+  await assert.rejects(exportProjectEnvironments(f.options), /Not attempted: preparation cancelled/);
+  assert.equal(requests, 1);
+  assert.equal(existsSync(f.options.filename), false);
+});
+
+test('explicit preparation cancellation terminates its detached helper and descendants', {skip: process.platform !== 'linux'}, async t => {
+  const f = fixture(t, {});
+  const pids = path.join(f.directory, 'pids.json');
+  const helper = path.join(f.directory, 'tree.cjs');
+  writeFileSync(helper, `const {spawn}=require('node:child_process');const fs=require('node:fs');const child=spawn(process.execPath,['-e','process.on("SIGTERM",()=>{});setInterval(()=>{},1000)'],{stdio:'ignore'});fs.writeFileSync(${JSON.stringify(pids)},JSON.stringify([process.pid,child.pid]));setInterval(()=>{},1000);`);
+  const runner = path.join(f.directory, 'runner.mjs');
+  writeFileSync(runner, `import {exec} from ${JSON.stringify(pathToFileURL(path.join(root, 'cli/lib/process.mjs')).href)};try{await exec(process.execPath,[${JSON.stringify(helper)}],{capture:true,timeout:10000,cancelOnSignal:true});process.exitCode=2;}catch(error){console.log(JSON.stringify({cancelled:error.cancelled}));}`);
+  const child = spawn(process.execPath, [runner], {stdio: ['ignore', 'pipe', 'pipe']});
+  let output = '', errors = '';
+  child.stdout.on('data', value => { output += value; }); child.stderr.on('data', value => { errors += value; });
+  const closed = new Promise((resolve, reject) => { child.on('error', reject); child.on('close', code => resolve(code)); });
+  t.after(() => child.kill('SIGKILL'));
+  const deadline = Date.now() + 5000;
+  while (!existsSync(pids) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
+  assert(existsSync(pids), 'Owned process tree did not start');
+  const owned = JSON.parse(readFileSync(pids));
+  t.after(() => { for (const pid of owned) try { process.kill(pid, 'SIGKILL'); } catch {} });
+  child.kill('SIGINT');
+  assert.equal(await closed, 0, errors);
+  assert.equal(JSON.parse(output).cancelled, true);
+  for (const pid of owned) {
+    let state;
+    try { state = readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1].split(' ')[0]; } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    assert(!state || state === 'Z', `Owned process ${pid} survived cancellation (${state})`);
+  }
+});
 function fixture(t, model) {
   const directory = mkdtempSync(path.join(tmpdir(), 'prepare-context-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));

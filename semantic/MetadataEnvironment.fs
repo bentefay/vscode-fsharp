@@ -68,8 +68,29 @@ module MetadataEnvironment =
         for file in references do if not(File.Exists file) then failwith $"Missing environment reference: {file}"
         let owned=Json.array "workspaceAssemblyPaths" parameters |> Array.map(fun x -> Paths.canonical(x.GetString())) |> fun xs -> HashSet<string>(xs,Paths.comparer)
         let requested=Json.array "names" parameters |> Array.map(fun x -> x.GetString())
-        let names=HashSet<string>((if requested.Length=0 then [|"Some";"None";"ValueSome";"ValueNone";"option";"voption";"int";"string"|] else requested),StringComparer.Ordinal)
+        let requestedNames=if requested.Length=0 then [|"Some";"None";"ValueSome";"ValueNone";"option";"voption";"int";"string"|] else requested
+        let names=HashSet<string>(requestedNames,StringComparer.Ordinal)
         if names.Count>64 || names |> Seq.exists(fun n -> String.IsNullOrEmpty n || n.Length>128) then failwith "Requested-name limits exceeded"
+        let importContext=Json.tryProp "importContext" parameters |> Option.map(fun value ->
+            if shared.IsSome then failwith "Scoped environment requires an independent import"
+            let paths name =
+                let values=Json.array name value |> Array.map(fun item -> item.GetString())
+                if values.Length>4096 || values |> Array.exists(fun file -> String.IsNullOrEmpty file || not(Path.IsPathRooted file) || Paths.canonical file<>file)
+                   || (values |> Array.distinct).Length<>values.Length then failwith $"Invalid scoped import {name}"
+                values
+            let effective=paths "requestedReferencePaths"
+            let exclusions=paths "sourceExcludedAssemblyPaths"
+            let selectedNames=Json.array "requestedNames" value |> Array.map(fun item -> item.GetString())
+            if effective.Length=0 || selectedNames<>requestedNames || not(owned.SetEquals exclusions) then failwith "Scoped import request disagrees with loading inputs"
+            // Absent represented source outputs may be omitted from physical
+            // loading. Keep the full effective vector in applicability; no
+            // missing external or existing input may disappear silently.
+            let physical=effective |> Array.filter(fun file ->
+                if File.Exists file then true
+                elif owned.Contains file then false
+                else failwith $"Missing scoped external reference: {file}")
+            if physical<>references then failwith "Scoped effective references disagree with ordered physical import"
+            {|requestedReferencePaths=effective;sourceExcludedAssemblyPaths=exclusions;requestedNames=selectedNames|})
         let context=shared |> Option.defaultWith(fun()->MetadataContext.create references)
         MetadataContext.require context references
         let producer,producerInputs=context.producer.DeepClone(),context.producerInputs
@@ -210,7 +231,7 @@ module MetadataEnvironment =
         let referenceBindings=selected |> Array.map(fun (name,file)->{|assemblyName=name;path=file;identity=System.Reflection.AssemblyName.GetAssemblyName(file).FullName;isWorkspace=owned.Contains file|})
         MetadataContract.verify producerInputs
         let partial=unknownDomains.Count>0
-        let schemaVersion=if partial then 3 else 2
+        let schemaVersion=if importContext.IsSome then 4 elif partial then 3 else 2
         let completeness=if partial then "partial" else "exact"
         let typeInventory=if partial then "known-external-type-declarations" else "all-external-type-declarations"
         let scopeInventory=if partial then "known-external-namespace-and-module-declarations" else "all-external-namespace-and-module-declarations"
@@ -219,6 +240,11 @@ module MetadataEnvironment =
         if partial then
             artifact["environmentCoverageVersion"] <- Json.node 1
             artifact["unknownDomains"] <- Json.node unknownDomains
+        match importContext with
+        | Some value ->
+            artifact["importContextVersion"] <- Json.node 1
+            artifact["importContext"] <- Json.node value
+        | None -> ()
         let outputPath=Json.str "outputPath" "" parameters
         if outputPath="" then artifact else
             let outputPath=Paths.canonical outputPath

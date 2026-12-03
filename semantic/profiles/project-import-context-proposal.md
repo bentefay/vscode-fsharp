@@ -1,6 +1,7 @@
 # Project-specific import environments: interface proposal for review
 
-Status: proposed, not implemented or qualified. This follows the separable
+Status: producer implemented; native integration and actual scoped publication
+remain qualification gates. This follows the separable
 ownership/per-edge correction in `3ca1bcc`. Current union coverage remains a
 required failure. No Web driver, editor action, provider execution, source
 compilation or Cosmos mutation is part of this proposal.
@@ -155,7 +156,7 @@ a design proposal.
 
 ## Early gates now executed
 
-The scoped publication path remains unimplemented. Independent early controls
+The early controls preceded scoped implementation. Evidence is retained
 are now retained under `.cache/context-qualification/`:
 
 - `foreign-image-fixture-v2/report.json`: three PE-verified private images,
@@ -194,3 +195,45 @@ evaluated ProjectReferenceWithConfiguration, never infer false from an empty
 image row. False plus images conflicts; true without proven selected images
 and missing/ambiguous values remain unknown. The relevance correction and
 native controls precede scoped publication acceptance.
+
+## Producer implementation and remaining gates
+
+`prepare --project-contexts --native-index` evaluates a fresh generation, then
+imports each project separately. `libraries environment --project-contexts
+--native-index --model ... --output ...` uses an existing immutable model.
+Both require schema 4 children with exact ordered effective references,
+source exclusions and requested names; absent represented output paths remain
+in the declared vector even when physical loading omits them. Each child is
+prepared by Rust, hashed, and bound into the index. The native command
+`metadata validate-environments <index>` must return
+`{"validated":true,"contexts":N}` before settings are written.
+
+The producer caps the index at 256 project variants and 1 MiB and gives the
+metadata/native import phase one overall timeout. Each failed project is
+recorded independently. Cancellation kills the active owned process group,
+records remaining projects as unattempted, and prevents settings publication.
+Existing generations are retained. No cross-context reuse is implemented.
+Metrics identify each project and separate helper/native operations; sampled
+owned process-tree RSS excludes the CLI/editor and is not a memory bound.
+
+Scoped settings deliberately omit a library catalog. The report identifies
+external catalog navigation as unavailable; source preparation and scoped
+declaration inventories do not establish complete external definition/hover
+support or public reference completeness. Editor actions and automatic folder
+execution remain deferred.
+
+`project-import-headers-before/report.json` preserves ten failures against the
+old helper. `project-import-headers-after/report.json` passes all ten cases:
+three divergent image inventories, an absent source image retained in the
+header, and six malformed-request refusals. `project-import-scoped-cli-v2.log`
+passes 18 CLI/lifecycle controls, including native rejection, model mutation,
+distinct contexts and actual detached-process-tree cancellation. The native
+consumer owns its independent applicability and navigation regressions.
+
+Actual `project-context-v5/projects.json` contains five projects/206 sources,
+nullable relevance, and selected represented images plus own outputs as each
+project's exclusion vector. Its before/after Cosmos audit is byte-identical.
+The preceding v4 union preparation exits 1 on the known package-image omission
+and writes no settings; this remains a failure, not scoped acceptance. Scoped
+all-project coverage, native validation and stale/restart navigation gates are
+still pending at this checkpoint.

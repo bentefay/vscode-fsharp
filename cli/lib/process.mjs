@@ -20,7 +20,7 @@ export async function exec(command, args = [], options = {}) {
     args = ['--config', 'registry.global-min-publish-age="2 days"', '--config', 'resolver.incompatible-publish-age="deny"', ...args];
   }
   if (command === 'dotnet' && ['build', 'restore', 'publish'].includes(args[0])) await exec('python3', ['scripts/dependency-age.py', '--cached']);
-  const { capture = false, timeout = 300000, input, measurement, ...spawnOptions } = options;
+  const { capture = false, timeout = 300000, input, measurement, cancelOnSignal = false, ...spawnOptions } = options;
   return new Promise((resolve, reject) => {
     const processGroup = process.platform !== 'win32';
     const child = spawn(command, args, { cwd: root, stdio: capture ? [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] : 'inherit', detached: processGroup, ...spawnOptions });
@@ -67,6 +67,7 @@ export async function exec(command, args = [], options = {}) {
     child.stdout?.on('data', chunk => { output += chunk; });
     child.stderr?.on('data', chunk => { errors += chunk; });
     let timedOut = false;
+    let cancelled = false;
     let killTimer;
     const kill = signal => {
       try {
@@ -74,22 +75,28 @@ export async function exec(command, args = [], options = {}) {
         else child.kill(signal);
       } catch (error) { if (error.code !== 'ESRCH') throw error; }
     };
-    const timer = setTimeout(() => {
-      timedOut = true;
+    const stop = () => {
       kill('SIGTERM');
-      killTimer = setTimeout(() => kill('SIGKILL'), 5000);
-      killTimer.unref();
-    }, timeout);
-    child.on('error', error => { clearTimeout(timer); clearTimeout(killTimer); finishMeasurement(); reject(error); });
+      if (!killTimer) { killTimer = setTimeout(() => kill('SIGKILL'), 5000); killTimer.unref(); }
+    };
+    const cancel = () => { cancelled = true; stop(); };
+    const removeCancellation = () => {
+      if (cancelOnSignal) { process.removeListener('SIGINT', cancel); process.removeListener('SIGTERM', cancel); }
+    };
+    if (cancelOnSignal) { process.on('SIGINT', cancel); process.on('SIGTERM', cancel); }
+    const timer = setTimeout(() => { timedOut = true; stop(); }, timeout);
+    child.on('error', error => { clearTimeout(timer); clearTimeout(killTimer); removeCancellation(); finishMeasurement(); reject(error); });
     child.on('close', (code, signal) => {
       clearTimeout(timer);
       clearTimeout(killTimer);
+      removeCancellation();
       finishMeasurement();
-      if (timedOut) kill('SIGKILL');
-      if (code === 0 && !timedOut) resolve(output.trim());
+      if (timedOut || cancelled) kill('SIGKILL');
+      if (code === 0 && !timedOut && !cancelled) resolve(output.trim());
       else {
-        const error = new Error(`${command} ${args.join(' ')} failed (${timedOut ? `timeout after ${timeout}ms` : signal || code})${capture ? '\n' + output + errors : ''}`);
+        const error = new Error(`${command} ${args.join(' ')} failed (${cancelled ? 'cancelled' : timedOut ? `timeout after ${timeout}ms` : signal || code})${capture ? '\n' + output + errors : ''}`);
         error.exitCode = timedOut || signal ? null : code;
+        error.cancelled = cancelled;
         reject(error);
       }
     });
