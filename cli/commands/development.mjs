@@ -44,6 +44,7 @@ export async function check() {
   await exec('python3', ['scripts/test_dependency_age.py']);
   await exec('python3', ['scripts/test_normalize_vsix.py']);
   await exec('python3', ['evaluation/test_engine_corpus_gate.py']);
+  await exec('python3', ['extension/test/e2e/test_prepare_context.py']);
   await exec('node', ['--test', 'scripts/restore-parser-sources.test.mjs', 'scripts/package-output.test.mjs', 'scripts/isolated-install.test.mjs', 'scripts/prepare-context.test.mjs', 'extension/test/e2e/manifest.test.cjs', 'extension/test/editorLaunch.test.cjs']);
   await exec('node',['node_modules/typescript/bin/tsc','-p','extension/tsconfig.json','--noEmit']);
   await exec('cargo',['fmt','--all','--','--check']);
@@ -92,6 +93,7 @@ export class TestCommand extends Command {
   static paths=[['test']];
   layer=Option.String();
   async execute(){
+    if(this.layer==='prepared-editor-harness') { await exec('python3', ['extension/test/e2e/test_prepare_context.py']); return; }
     if(this.layer==='installer') { await exec('node',['--test','scripts/isolated-install.test.mjs']); return; }
     if(this.layer==='preparation') { await exec('node',['--test','scripts/prepare-context.test.mjs']); return; }
     if(this.layer==='nix-profile') {
@@ -167,7 +169,9 @@ export class TestCommand extends Command {
       for (const key of ['FSHARP_E2E_CODE', 'FSHARP_E2E_VSIX', 'FSHARP_E2E_OUTPUT']) if (!process.env[key]) throw new Error(`${key} is required for the immutable packaged editor gate.`);
       await exec('extension/test/with-display.sh', ['python3', 'extension/test/e2e/run.py',
         '--code', process.env.FSHARP_E2E_CODE, '--vsix', process.env.FSHARP_E2E_VSIX,
-        '--manifest', process.env.FSHARP_E2E_MANIFEST || path.join(root, 'extension/test/e2e/manifest.json'), '--output', process.env.FSHARP_E2E_OUTPUT], { timeout: 240000 });
+        '--manifest', process.env.FSHARP_E2E_MANIFEST || path.join(root, 'extension/test/e2e/manifest.json'), '--output', process.env.FSHARP_E2E_OUTPUT,
+        ...(process.env.FSHARP_E2E_PREPARE_CONTEXT ? ['--prepare-context', process.env.FSHARP_E2E_PREPARE_CONTEXT] : [])],
+        { timeout: process.env.FSHARP_E2E_PREPARE_CONTEXT ? 780000 : 240000 });
       return;
     }
     if(this.layer==='unit') return check();

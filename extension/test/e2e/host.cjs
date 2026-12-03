@@ -46,6 +46,11 @@ exports.run = async () => {
         }
         if(test.restartBackend){c.restartWitness={command:'fsharpNavigator.restart',beforeSnapshot:api.lastResult?.snapshotId};await vscode.commands.executeCommand('fsharpNavigator.restart');}
         const doc=await vscode.workspace.openTextDocument(vscode.Uri.file(path.join(roots[test.fixture],test.query.file))),q=new vscode.Position(test.query.line,test.query.character),editor=await vscode.window.showTextDocument(doc,{preview:false});editor.selection=new vscode.Selection(q,q);await vscode.commands.executeCommand('workbench.action.focusActiveEditorGroup');
+        if(test.awaitPreparedContext){
+          c.contextBefore=await api.stats();
+          c.contextReady=await wait(async()=>{const stats=await api.stats();c.contextLastObserved=stats;return stats.length===1&&stats.every(s=>s.background?.phase==='ready'&&s.background.modelProvisional===false&&s.background.projectsDiscovered===test.awaitPreparedContext.projects&&s.background.filesIndexed===test.awaitPreparedContext.files)&&stats;},'prepared context adoption required before this phase',60000);
+          for(const stat of c.contextReady)for(const key of ['compilerLaunches','helperStarts','decompilerStarts'])assert.equal(stat[key],0,'No helper after explicit preparation, including restart');
+        }
         if(c.consumerBeforeEdit&&test.edit.file!==test.query.file){c.consumerAfterEdit={uri:doc.uri.toString(),version:doc.version,hash:hash(doc.getText()),isDirty:doc.isDirty};assert.deepEqual(c.consumerAfterEdit,c.consumerBeforeEdit,'Consumer unchanged by linked edit');}
         await wait(async()=>{const s=await state();return !s.offer&&!s.picker;},'previous choices cleared');c.origin=current();assert.equal(c.origin.uri,doc.uri.toString());assert.ok(editor.selection.active.isEqual(q));
         await renderer.evaluate(`(()=>{window.__fsnavE2EKeys=[];window.__fsnavE2EKeyListener&&document.removeEventListener('keydown',window.__fsnavE2EKeyListener,true);window.__fsnavE2EKeyListener=e=>window.__fsnavE2EKeys.push({key:e.key,shiftKey:e.shiftKey,altKey:e.altKey,inEditor:!!e.target.closest?.('.monaco-editor'),trusted:e.isTrusted});document.addEventListener('keydown',window.__fsnavE2EKeyListener,true);})()`);

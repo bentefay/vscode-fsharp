@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Packaged actual-key F12 tests in a disposable controlled VS Code profile.
-No downloads, builds, project preparation, normal-profile installs or provider-query substitutes.
+No downloads, builds, normal-profile installs or provider-query substitutes.
+Project preparation requires the separate explicit test-only --prepare-context option.
 Run through `cli/bin/run test e2e` with explicit paths, or inside the existing display wrapper.
 """
-import argparse, hashlib, json, os, re, shutil, signal, socket, subprocess, tempfile, zipfile
+import argparse, contextlib, hashlib, json, os, re, shutil, signal, socket, subprocess, tempfile, time, zipfile
 from pathlib import Path
+import prepareContext
 HERE = Path(__file__).resolve().parent
 
 def digest(path):
@@ -20,6 +22,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('code', 'vsix', 'manifest', 'output'):
         parser.add_argument('--' + name, required=True, type=Path)
+    parser.add_argument('--prepare-context', type=Path, help='Explicit reviewed producer specification; never a workspace command')
     args = parser.parse_args()
     code, vsix, manifest_path, output = (getattr(args, n).resolve() for n in ('code', 'vsix', 'manifest', 'output'))
     assert not (code.parent/'data').exists(), 'Portable Code data directory would override isolation'
@@ -37,6 +40,8 @@ def main():
     descriptor_path = Path(os.environ['FSHARP_E2E_PREPARED_DESCRIPTOR']).resolve() if external and os.environ.get('FSHARP_E2E_PREPARED_DESCRIPTOR') else None
     assert not external or descriptor_path, 'Prepared asset manifest requires explicit FSHARP_E2E_PREPARED_DESCRIPTOR'
     prepared = json.loads(descriptor_path.read_text()) if descriptor_path else None
+    preparation_spec = args.prepare_context.resolve() if args.prepare_context else None
+    assert not preparation_spec or prepared, 'Explicit preparation requires an original-root prepared descriptor'
     if prepared:
         assert len(external) == len(manifest['fixtures']) == 1, 'Prepared assets must use a separate one-root suite'
         assert prepared['schemaVersion'] == 1 and external[0]['externalAsset'] == prepared['asset']
@@ -61,12 +66,15 @@ def main():
         if case.get('expectedFailure'):
             assert case['expectedFailure'].get('reason') and case['expectedFailure'].get('issue') and case['expectedFailure'].get('match'), 'Expected failures require a scoped reason and error match'
     output.mkdir(parents=True, exist_ok=False)
-    inputs = [code, vsix, manifest_path, HERE/'run.py', HERE/'host.cjs', HERE/'renderer.cjs', HERE/'referenceUi.cjs', HERE/'referenceFreshness.cjs', HERE/'hoverUi.cjs', HERE/'treeUi.cjs', HERE/'definitionFreshness.cjs']
+    inputs = [code, vsix, manifest_path, HERE/'run.py', HERE/'prepareContext.py', HERE/'host.cjs', HERE/'renderer.cjs', HERE/'referenceUi.cjs', HERE/'referenceFreshness.cjs', HERE/'hoverUi.cjs', HERE/'treeUi.cjs', HERE/'definitionFreshness.cjs']
     if descriptor_path: inputs.append(descriptor_path)
+    if preparation_spec: inputs.append(preparation_spec)
     hashes = {str(p): digest(p) for p in inputs}
     for p in [manifest_path, HERE/'run.py', HERE/'host.cjs', HERE/'renderer.cjs', HERE/'referenceUi.cjs', HERE/'referenceFreshness.cjs', HERE/'hoverUi.cjs', HERE/'treeUi.cjs', HERE/'definitionFreshness.cjs']:
         shutil.copy2(p, output/p.name)
     if descriptor_path: shutil.copy2(descriptor_path, output/'prepared-descriptor.json')
+    shutil.copy2(HERE/'prepareContext.py', output/'prepareContext.py')
+    if preparation_spec: shutil.copy2(preparation_spec, output/'preparation-spec.json')
     with zipfile.ZipFile(vsix) as archive:
         package = json.loads(archive.read('extension/package.json'))
         assert package['publisher'] + '.' + package['name'] == 'bentefay.fsharp-navigator'
@@ -78,6 +86,7 @@ def main():
     env = {k: v for k, v in os.environ.items() if not k.startswith(('VSCODE_', 'ELECTRON_')) and k != 'NODE_OPTIONS'
            and not re.search(r'(^|_)(TOKEN|PASSWORD|PASSWD|SECRET|CREDENTIAL|AUTHORIZATION|API_KEY|COOKIE)($|_)', k)
            and k not in {'SSH_AUTH_SOCK', 'GIT_ASKPASS', 'SSH_ASKPASS', 'BASH_ENV', 'ENV', 'FSHARP_BACKEND_PATH', 'FSHARP_TEST_VSIX'}}
+    assert not (preparation_spec and prepared.get('environment')), 'Fresh preparation must use the finalized environment without restoration'
     if prepared and prepared.get('environment'):
         assert set(prepared['environment']) == {'DOTNET_ROOT'}, 'Only certified SDK spelling may be restored'
         sdk = prepared['environment']['DOTNET_ROOT']
@@ -106,13 +115,18 @@ def main():
             report['preparedInputsBefore'] = verify_prepared()
             report['preparationBoundary'] = 'Explicit opt-in original path-bound prepared root and genuine catalog/environment/model; no certificate relocation, edits, build, restore or helper invocation. New native index/cache lives in disposable extension storage.'
             report['noPreparation'] = 'This run consumes existing explicitly prepared assets. It does not establish default unprepared hover behavior.'
-        with tempfile.TemporaryDirectory(prefix='fsnav-packaged-e2e-') as td:
+        # Retain explicitly prepared paths for independent diagnostics and
+        # backend restarts. Normal suites still clean up automatically.
+        temporary = contextlib.nullcontext(tempfile.mkdtemp(prefix='fsnav-packaged-e2e-')) if preparation_spec else tempfile.TemporaryDirectory(prefix='fsnav-packaged-e2e-')
+        with temporary as td:
             temp = Path(td); roots = {}; workspace_roots = {}; fixtures = temp/'fixtures'; fixtures.mkdir()
+            if preparation_spec: report['retainedDisposableDirectory'] = str(temp)
             for key in ('XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_RUNTIME_DIR', 'TMPDIR'):
                 # Unix-domain sockets have a short pathname limit. Keep the
                 # private runtime directory short without reusing user storage.
                 private = temp/('r' if key == 'XDG_RUNTIME_DIR' else key.lower()); private.mkdir(mode=0o700); env[key] = str(private)
             env['TMP'] = env['TMPDIR']; env['TEMP'] = env['TMPDIR']
+            if preparation_spec: env['FSHARP_NAVIGATOR_TMPDIR'] = env['TMPDIR']
             report['privateEnvironmentDirectories'] = {key: env[key] for key in ('XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_RUNTIME_DIR', 'TMPDIR')}
             report['fixtureAncestors'] = [str(p) for p in fixtures.parents]
             for fixture in manifest['fixtures']:
@@ -163,11 +177,22 @@ def main():
             with socket.socket() as sock: sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
             run_env = {**env, 'FSNAV_E2E_MANIFEST': str(manifest_path), 'FSNAV_E2E_ROOTS': json.dumps(roots),
                        'FSNAV_E2E_RESULT': str(output/'host.json'), 'FSNAV_E2E_PORT': str(port), 'FSHARP_NAVIGATOR_TRACE': '0'}
+            if preparation_spec:
+                native_name = 'extension/bin/linux-x64/fsharp-navigator'
+                assert native_name in bundled, 'Explicit producer qualification requires the packaged Linux x64 native'
+                native = installed_root/Path(native_name).relative_to('extension')
+                prepareContext.prepare(preparation_spec, prepared, native, bundled[native_name], run_env, output, report)
+                report['preparedInputsBefore'] = verify_prepared()
+                settings.update({'fsharpNavigator.'+key:value for key,value in prepared['settings'].items()})
+                (user/'User/settings.json').write_text(json.dumps(settings)); report['settings'] = settings
+                report['noPreparation'] = 'Separate explicit opt-in producer stage completed before editor startup; subsequent navigation/restart must launch no helper.'
+                report['preparationBoundary'] = 'Fresh generation from frozen helper and exact packaged native in the finalized disposable environment; no certificate relocation, helper rebuild, restore, source compilation or semantic snapshot.'
             command = [str(code), str(workspace), *flags, '--disable-workspace-trust', '--disable-gpu',
                        '--disable-updates', '--disable-telemetry', '--skip-welcome', '--skip-release-notes',
                        '--ozone-platform=x11', f'--remote-debugging-port={port}', '--remote-debugging-address=127.0.0.1',
                        '--extensionDevelopmentPath='+str(probe), '--extensionTestsPath='+str(HERE/'host.cjs')]
             report['command'] = command
+            editor_started = time.monotonic()
             with (output/'editor.log').open('w') as log:
                 child = subprocess.Popen(command, env=run_env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
                 try: report['editorExitCode'] = child.wait(timeout=180)
@@ -177,6 +202,13 @@ def main():
                         os.killpg(child.pid, signal.SIGTERM)
                         try: child.wait(timeout=5)
                         except subprocess.TimeoutExpired: os.killpg(child.pid, signal.SIGKILL); child.wait()
+            report['editorProcessWallMs'] = (time.monotonic()-editor_started)*1000
+            if preparation_spec:
+                spec = json.loads(preparation_spec.read_text())
+                after = prepareContext.snapshot(Path(spec['sourceRepository']))
+                before = json.loads((output/'source-after-preparation.json').read_text())
+                assert before == after, 'Editor navigation/restart changed source or generated project inputs'
+                report['editorProjectInputsUnchanged'] = True
             if source_root:
                 report['sourceInputsAfter'] = source_inventory()
                 assert report['sourceInputsBefore'] == report['sourceInputsAfter'], 'Original workspace sources changed during the run'

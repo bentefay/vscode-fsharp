@@ -461,3 +461,41 @@ paths, setting `FSHARP_E2E_MANIFEST=extension/test/e2e/source-restart-regression
 On Linux, a deep worktree path may require a short task-owned
 `FSHARP_NAVIGATOR_TMPDIR` so the disposable editor's Unix socket fits its path
 limit. This does not change sandboxing or use a normal editor profile.
+
+### Explicit preparation in the disposable environment
+
+`FSHARP_E2E_PREPARE_CONTEXT=/absolute/path/reviewed-spec.json` opts the E2E
+command into a separate preparation stage. It requires the existing original-root
+prepared descriptor and a private specification of kind
+`explicit-four-project-editor-preparation` (schema version 1). The specification
+pins the producer CLI, complete frozen helper manifest, assembly and packaged
+native hashes, enumerates the four expected project paths and lists the exact
+allowed generated paths under `obj`. Compilation outputs cannot be allowlisted.
+No arbitrary command or argument array is accepted from a workspace.
+
+The harness installs the immutable package, finalizes its private environment,
+then constructs the fixed `cli/bin/run prepare` invocation with the supplied
+frozen helper, assembly and exact installed native. It never builds the helper,
+restores projects or requests a semantic snapshot. `FN_DEVENV=1` is required;
+TEMP, TMP, TMPDIR and the CLI temporary selector retain the same private value
+for preparation and editor startup. Preparation uses a fresh generation, a
+360-second whole-command bound and tracked descendant/group cleanup. Its
+measurements are separate from editor process/query measurements.
+
+Before loading generated settings only into the disposable profile, the harness
+checks reusable four-project membership, version-4 environment witnesses and
+partial schema-3 provider coverage. Unknown provider domains stay unknown.
+Source/project/assets/config hashes and generated side effects are audited;
+original descriptors and certificates are never rewritten. The explicitly
+prepared generation and disposable directory are retained for independent
+diagnostics and backend restart. Reports name those private paths.
+
+A case may specify `awaitPreparedContext: {projects: 4, files: 738}` to record a
+separate readiness barrier before keyboard navigation. This is context adoption
+evidence, not a successful definition/reference oracle. Place it after a real
+keyboard query requiring project context has started background preparation,
+including after a backend restart. A locally resolved parameter can leave the
+project model idle; this barrier does not initiate project loading itself. The host checks zero
+compiler/helper/decompiler launches after preparation, including a restarted
+backend. `cli/bin/run test prepared-editor-harness` exercises preparation guards
+and whole-process-tree timeout cleanup without invoking a real producer.
