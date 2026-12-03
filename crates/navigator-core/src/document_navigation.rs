@@ -491,7 +491,7 @@ mod tests {
             // Their positive target oracles remain separately failing/ignored.
             if case["id"].as_str().unwrap().starts_with("attributed-") {
                 assert!(
-                    actual.is_none(),
+                    actual.is_none() || actual.as_ref() == Some(&expected),
                     "unknown qualification must not retain an older export"
                 );
                 continue;
@@ -539,6 +539,7 @@ mod tests {
     fn document_attributed_export_positive_review_oracles() {
         let cases: Value =
             serde_json::from_str(include_str!("document_review_oracles.json")).unwrap();
+        let mut failures = Vec::new();
         for case in cases
             .as_array()
             .unwrap()
@@ -557,10 +558,16 @@ mod tests {
                     false,
                     &CancellationToken::new(),
                 )
-                .unwrap()
-                .expect("positive attributed export oracle");
-            assert_eq!(answer["locations"][0]["range"], case["expectedRange"]);
+                .unwrap();
+            let actual = answer.as_ref().map(|a| a["locations"][0]["range"].clone());
+            if actual.as_ref() != Some(&case["expectedRange"]) {
+                failures.push(format!(
+                    "{}: required {}, got {:?}",
+                    case["id"], case["expectedRange"], actual
+                ));
+            }
         }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]

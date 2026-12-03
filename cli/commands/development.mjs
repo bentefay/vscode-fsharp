@@ -167,6 +167,9 @@ export class TestCommand extends Command {
     if(this.layer==='unit') return check();
     if (this.layer === 'decompiler') { await buildDecompiler(); await exec('python3', ['semantic/Decompiler/test.py']); return; }
     if (this.layer === 'document') { await exec('cargo', ['test', '--workspace', '--locked', 'document_']); return; }
+    if (this.layer === 'document-review-positive') {
+      await exec('cargo', ['test', '--workspace', '--locked', 'document_attributed_export_positive_review_oracles', '--', '--ignored']); return;
+    }
     if (this.layer === 'helper') { await exec('cargo', ['test', '--workspace', '--locked', 'helper::tests']); return; }
     if (this.layer === 'safety') {
       await build();

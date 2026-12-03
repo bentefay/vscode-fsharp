@@ -4807,6 +4807,21 @@ mod integration_tests {
                 .as_str()
                 .unwrap()
                 .ends_with("/B.fs"));
+            assert_eq!(
+                ready["locations"][0]["range"],
+                json!({"start":{"line":1,"character":4},"end":{"line":1,"character":9}})
+            );
+            ws.dispatch("document/open", &json!({"path":root.join("B.fs"),"version":1,"text":"// acknowledged dirty dependency\nmodule LibraryB\nlet value = 2\n"})).unwrap();
+            let dirty = ws.dispatch("navigation/definition", &cursor).unwrap();
+            assert_eq!(dirty["completeness"], "exact", "{dirty}");
+            assert_eq!(
+                dirty["locations"][0]["range"],
+                json!({"start":{"line":2,"character":4},"end":{"line":2,"character":9}})
+            );
+            ws.dispatch("document/close", &json!({"path":root.join("B.fs")}))
+                .unwrap();
+            let closed = ws.dispatch("navigation/definition", &cursor).unwrap();
+            assert_eq!(closed["locations"], ready["locations"]);
             assert_eq!(ws.index.counters.helper_starts, 0);
         }
         fs::remove_dir_all(root).unwrap();

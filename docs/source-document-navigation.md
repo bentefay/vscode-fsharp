@@ -77,6 +77,10 @@ the ordered value environment. Unknown attribute qualification removes conflicti
 older unqualified case/label exports. The two independent attributed-export
 positive oracles remain known navigation gaps; their safe-refusal regressions
 must not be reported as successful navigation.
+`cli/bin/run test document-review-positive` explicitly runs both strict attributed
+target oracles and currently fails for both. The aggregate keeps their separate
+safety checks active: only the authored target or a refusal is allowed, never
+the older shadowed target.
 
 Provisional project contexts retain the existing exactness guard. Candidate
 inventory now includes nominal declaration heads as well as fields and values.
