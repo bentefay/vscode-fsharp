@@ -10318,6 +10318,75 @@ mod tests {
     }
 
     #[test]
+    fn instance_method_static_self_qualifier_keeps_imported_module_competition() {
+        // Authored source target is the class member at 3:18-22. Even inside
+        // that class, an earlier opened Clock module can own Clock.From;
+        // nominal type identity alone does not prove expression qualification.
+        let source = "namespace Consumer\nopen External\ntype Clock private () =\n    static member From(value:int) = value\n    static member Read() = Clock.From 1\n    static member TypeOnly(value:Clock) = value\n";
+        for (data, partial, expected) in [
+            ("module External\nlet marker = 0\n", false, true),
+            (
+                "module External\nmodule Clock =\n    let From value = value\n",
+                false,
+                false,
+            ),
+            ("module External\nlet marker = 0\n", true, false),
+        ] {
+            let (path, mut ws) = ordered_source_fixture(source, &[("Data.fs", data)]);
+            if partial {
+                partial_provider_inventory(&path, &mut ws);
+            }
+            for phase in 0..3 {
+                let shift = usize::from(phase == 1);
+                if phase == 1 {
+                    ws.dispatch("document/change", &json!({"path":path.join("Main.fs"),"version":1,"text":format!("// dirty\n{source}")})).unwrap();
+                } else if phase == 2 {
+                    drop(ws);
+                    ws = Workspace::open(&json!({"root":path})).unwrap();
+                    certify_type_names(&path, &mut ws, json!({}));
+                    if partial {
+                        partial_provider_inventory(&path, &mut ws);
+                    }
+                }
+                let nominal = query(&mut ws, &path, "navigation/definition", 5 + shift, 33);
+                assert_eq!(
+                    nominal["completeness"], "exact",
+                    "The local type itself is proven in all three environments: {nominal}"
+                );
+                assert_eq!(
+                    nominal["locations"],
+                    json!([{"uri":project::uri(path.join("Main.fs").to_str().unwrap()),"range":{"start":{"line":2+shift,"character":5},"end":{"line":2+shift,"character":10}}}]),
+                    "{nominal}"
+                );
+                let answer = query(&mut ws, &path, "navigation/definition", 4 + shift, 33);
+                let class_target = json!({"uri":project::uri(path.join("Main.fs").to_str().unwrap()),"range":{"start":{"line":3+shift,"character":18},"end":{"line":3+shift,"character":22}}});
+                if expected {
+                    assert_eq!(answer["completeness"], "exact", "{phase}: {answer}");
+                    assert_eq!(answer["locations"], json!([class_target]), "{answer}");
+                } else {
+                    assert_ne!(answer["locations"], json!([class_target]), "An imported module or unknown provider may precede type lookup: {phase}: {answer}");
+                    if answer["completeness"] == "exact" {
+                        assert!(!partial, "{answer}");
+                        assert_eq!(
+                            answer["locations"],
+                            json!([{"uri":project::uri(path.join("Data.fs").to_str().unwrap()),"range":{"start":{"line":2,"character":8},"end":{"line":2,"character":12}}}]),
+                            "Only the independently authored module value is valid here: {answer}"
+                        );
+                    } else {
+                        assert!(
+                            answer["locations"].as_array().unwrap().is_empty(),
+                            "{answer}"
+                        );
+                    }
+                }
+            }
+            assert_eq!(ws.index.counters.helper_starts, 0);
+            drop(ws);
+            fs::remove_dir_all(path).unwrap();
+        }
+    }
+
+    #[test]
     fn instance_method_public_member_of_private_type_is_accessible_in_its_module() {
         let source = "module Main\ntype private Journal() =\n    member _.Append(value:string) = ()\nlet write (log:Journal) = log.Append \"entry\"\n";
         let (path, mut ws) = workspace(source);
