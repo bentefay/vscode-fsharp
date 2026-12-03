@@ -1,0 +1,244 @@
+{
+  "schemaVersion": 1,
+  "suite": "acknowledged-source-dirty-backend-restart",
+  "fixtures": [
+    {
+      "id": "class-property",
+      "project": "Test.fsproj",
+      "files": {
+        "Test.fsproj": "<Project><ItemGroup><Compile Include=\"Main.fs\" /></ItemGroup></Project>\n",
+        "Main.fs": "module M\ntype private Box() =\n    member _.Count = 1\nlet read () =\n    let box = Box()\n    box.Count\n"
+      }
+    },
+    {
+      "id": "branch-owner",
+      "project": "Test.fsproj",
+      "files": {
+        "Test.fsproj": "<Project><ItemGroup><Compile Include=\"Main.fs\" /></ItemGroup></Project>\n",
+        "Main.fs": "module M\ntype State = { Value:int }\nlet read choice =\n    let seed:State = { Value=0 }\n    let result =\n        match choice with\n        | First -> seed\n        | Second value ->\n            match value with\n            | Third -> { Value=1 }\n            | Fourth -> seed\n    result.Value\n"
+      }
+    },
+    {
+      "id": "computation-reference",
+      "project": "Test.fsproj",
+      "files": {
+        "Test.fsproj": "<Project><ItemGroup><Compile Include=\"Main.fs\" /></ItemGroup></Project>\n",
+        "Main.fs": "module M\nlet result = maybe {\n    let! value = fetch()\n    return value\n}\n"
+      }
+    }
+  ],
+  "cases": [
+    {
+      "id": "class-property-dirty-restart",
+      "ruleId": "class-property-dirty-restart",
+      "fixture": "class-property",
+      "query": {
+        "file": "Main.fs",
+        "line": 6,
+        "character": 8
+      },
+      "expected": {
+        "kind": "exact",
+        "target": {
+          "file": "Main.fs",
+          "range": {
+            "start": {
+              "line": 3,
+              "character": 13
+            },
+            "end": {
+              "line": 3,
+              "character": 18
+            }
+          }
+        }
+      },
+      "restartBackend": true,
+      "edit": {
+        "file": "Main.fs",
+        "text": "// Unsaved shift\nmodule M\ntype private Box() =\n    member _.Count = 1\nlet read () =\n    let box = Box()\n    box.Count\n",
+        "baseline": {
+          "query": {
+            "file": "Main.fs",
+            "line": 5,
+            "character": 8
+          },
+          "expected": {
+            "kind": "exact",
+            "target": {
+              "file": "Main.fs",
+              "range": {
+                "start": {
+                  "line": 2,
+                  "character": 13
+                },
+                "end": {
+                  "line": 2,
+                  "character": 18
+                }
+              }
+            }
+          }
+        }
+      },
+      "oracle": {
+        "explanation": "Authored declaration/use ranges; unsaved prefix shifts one line and the restart command must create a new native session.",
+        "source": "generic source inspection"
+      }
+    },
+    {
+      "id": "branch-owner-dirty-restart",
+      "ruleId": "branch-owner-dirty-restart",
+      "fixture": "branch-owner",
+      "query": {
+        "file": "Main.fs",
+        "line": 12,
+        "character": 11
+      },
+      "expected": {
+        "kind": "exact",
+        "target": {
+          "file": "Main.fs",
+          "range": {
+            "start": {
+              "line": 2,
+              "character": 15
+            },
+            "end": {
+              "line": 2,
+              "character": 20
+            }
+          }
+        }
+      },
+      "restartBackend": true,
+      "edit": {
+        "file": "Main.fs",
+        "text": "// Unsaved shift\nmodule M\ntype State = { Value:int }\nlet read choice =\n    let seed:State = { Value=0 }\n    let result =\n        match choice with\n        | First -> seed\n        | Second value ->\n            match value with\n            | Third -> { Value=1 }\n            | Fourth -> seed\n    result.Value\n",
+        "baseline": {
+          "query": {
+            "file": "Main.fs",
+            "line": 11,
+            "character": 11
+          },
+          "expected": {
+            "kind": "exact",
+            "target": {
+              "file": "Main.fs",
+              "range": {
+                "start": {
+                  "line": 1,
+                  "character": 15
+                },
+                "end": {
+                  "line": 1,
+                  "character": 20
+                }
+              }
+            }
+          }
+        }
+      },
+      "oracle": {
+        "explanation": "Authored declaration/use ranges; unsaved prefix shifts one line and the restart command must create a new native session.",
+        "source": "generic source inspection"
+      }
+    },
+    {
+      "id": "computation-reference-dirty-restart",
+      "ruleId": "computation-reference-dirty-restart",
+      "fixture": "computation-reference",
+      "query": {
+        "file": "Main.fs",
+        "line": 4,
+        "character": 11
+      },
+      "expected": {
+        "kind": "exact",
+        "references": [
+          {
+            "file": "Main.fs",
+            "range": {
+              "start": {
+                "line": 3,
+                "character": 9
+              },
+              "end": {
+                "line": 3,
+                "character": 14
+              }
+            },
+            "text": "value"
+          },
+          {
+            "file": "Main.fs",
+            "range": {
+              "start": {
+                "line": 4,
+                "character": 11
+              },
+              "end": {
+                "line": 4,
+                "character": 16
+              }
+            },
+            "text": "value"
+          }
+        ]
+      },
+      "restartBackend": true,
+      "edit": {
+        "file": "Main.fs",
+        "text": "// Unsaved shift\nmodule M\nlet result = maybe {\n    let! value = fetch()\n    return value\n}\n",
+        "baseline": {
+          "query": {
+            "file": "Main.fs",
+            "line": 3,
+            "character": 11
+          },
+          "expected": {
+            "kind": "exact",
+            "references": [
+              {
+                "file": "Main.fs",
+                "range": {
+                  "start": {
+                    "line": 2,
+                    "character": 9
+                  },
+                  "end": {
+                    "line": 2,
+                    "character": 14
+                  }
+                },
+                "text": "value"
+              },
+              {
+                "file": "Main.fs",
+                "range": {
+                  "start": {
+                    "line": 3,
+                    "character": 11
+                  },
+                  "end": {
+                    "line": 3,
+                    "character": 16
+                  }
+                },
+                "text": "value"
+              }
+            ]
+          }
+        }
+      },
+      "oracle": {
+        "explanation": "Authored declaration/use ranges; unsaved prefix shifts one line and the restart command must create a new native session.",
+        "source": "generic source inspection",
+        "knownUsageCount": 1
+      },
+      "operation": "references",
+      "route": "sidebar",
+      "declarationIncluded": true
+    }
+  ]
+}

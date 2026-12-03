@@ -445,3 +445,19 @@ selects the implementation deliberately. The old package returned a wrong exact
 signature response; no wrong visible jump was captured before assertion abort.
 The fresh package passed this case and all prior 30 required cases, with the
 signature XFAIL unchanged. See [counterexample, limits and evidence](../../../docs/e2e-coverage.md#raw-target-containing-project-certainty).
+
+## Acknowledged source navigation after backend restart
+
+`source-restart-regression.json` adds three independently authored source cases:
+a class property, a record owner constrained by nested match branches, and a
+closed computation-expression reference set. Each runs a positive baseline,
+applies an unsaved prefix, executes the registered `fsharpNavigator.restart`
+command, and uses actual F12 or the References sidebar again. The harness checks
+the shifted URI/ranges and a new native session identity. It reverts the buffer
+and verifies unchanged fixture files afterward.
+
+Run it with `cli/bin/run test e2e` and the usual explicit Code, VSIX and output
+paths, setting `FSHARP_E2E_MANIFEST=extension/test/e2e/source-restart-regression.json`.
+On Linux, a deep worktree path may require a short task-owned
+`FSHARP_NAVIGATOR_TMPDIR` so the disposable editor's Unix socket fits its path
+limit. This does not change sandboxing or use a normal editor profile.
