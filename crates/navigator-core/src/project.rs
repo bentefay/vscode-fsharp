@@ -34,6 +34,10 @@ pub struct Project {
     #[serde(default)]
     pub workspace_assembly_references: Vec<String>,
     #[serde(default)]
+    pub source_assembly_paths: Vec<String>,
+    #[serde(default)]
+    pub project_reference_bindings: Vec<ProjectReferenceBinding>,
+    #[serde(default)]
     pub defines: Vec<String>,
     #[serde(default)]
     pub target_framework: String,
@@ -57,7 +61,19 @@ pub struct Project {
     pub exact: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectReferenceBinding {
+    pub project_path: String,
+    pub assembly_paths: Vec<String>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Model {
+    #[serde(
+        default,
+        rename = "assemblyOwnershipVersion",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub assembly_ownership_version: Option<u32>,
     pub root: String,
     pub projects: Vec<Project>,
     pub files: Vec<String>,
@@ -376,6 +392,7 @@ impl Discovery {
             files = sources;
         }
         Ok(Model {
+            assembly_ownership_version: None,
             validation_metrics: Default::default(),
             root,
             projects,
@@ -671,6 +688,8 @@ fn parse_project(path: &Path) -> Result<(Project, bool, Vec<String>)> {
             items,
             assembly_references: Vec::new(),
             workspace_assembly_references: Vec::new(),
+            source_assembly_paths: Vec::new(),
+            project_reference_bindings: Vec::new(),
             defines,
             target_framework,
             configuration,
@@ -702,6 +721,12 @@ impl Model {
         value: &Value,
         generation: &mut crate::validation::Generation,
     ) -> Result<Self> {
+        if let Some(version) = value.get("assemblyOwnershipVersion") {
+            anyhow::ensure!(
+                version.as_u64() == Some(1),
+                "Unsupported evaluated assembly ownership version; prepare it again"
+            );
+        }
         let mut projects: Vec<Project> =
             serde_json::from_value(value.get("projects").cloned().unwrap_or(json!([])))?;
         for project in &projects {
@@ -743,6 +768,10 @@ impl Model {
             })
             .unwrap_or_default();
         let model = Self {
+            assembly_ownership_version: value
+                .get("assemblyOwnershipVersion")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok()),
             root: root.into(),
             projects,
             files,
@@ -772,7 +801,12 @@ impl Model {
                     // Source-project identities do not depend on whether a
                     // workspace DLL has been built yet. External resolution
                     // existence is part of the imported reference selection.
-                    if binding.get("isWorkspace").and_then(Value::as_bool) == Some(true) {
+                    if binding.get("isWorkspace").and_then(Value::as_bool) == Some(true)
+                        && binding
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .is_some_and(|path| self.represented_source_assembly(project, path))
+                    {
                         continue;
                     }
                     if let (Some(path), Some(expected)) = (
@@ -824,6 +858,18 @@ impl Model {
                     fingerprints.contains_key(&normalize(path)),
                     "Evaluated project model has no fingerprint for {path}; prepare it again"
                 );
+            }
+            if self.assembly_ownership_version == Some(1) {
+                for project in &self.projects {
+                    for binding in &project.project_reference_bindings {
+                        if self.projects.iter().any(|p| p.path == binding.project_path) {
+                            continue;
+                        }
+                        for path in &binding.assembly_paths {
+                            anyhow::ensure!(fingerprints.contains_key(&normalize(path)), "Evaluated foreign project reference lacks a binary fingerprint: {path}; prepare it again");
+                        }
+                    }
+                }
             }
         }
         if self.exact {
@@ -1001,6 +1047,53 @@ mod membership_model_tests {
             vec![]
         };
         json!({"projects":[{"path":normalize(&project),"name":"P","files":[normalize(root.join("A.fs"))],"membershipReusable":true,"environmentCertificate":environment::empty_certificate(),"sourceMembership":memberships}],"completeness":"exact","inputs":[normalize(&project)],"inputHashes":[{"path":normalize(&project),"sha256":format!("{:x}",Sha256::digest(fs::read(&project).unwrap()))}]})
+    }
+    #[test]
+    fn foreign_project_metadata_fingerprints_replay_before_source_exclusion() {
+        let root = fixture();
+        let mut value = exported(&root, false);
+        let foreign_project = root.join("Foreign.csproj");
+        let foreign = root.join("Foreign.dll");
+        fs::write(&foreign_project, "<Project/>").unwrap();
+        fs::write(&foreign, b"foreign version one").unwrap();
+        value["assemblyOwnershipVersion"] = json!(1);
+        let project = &mut value["projects"][0];
+        project["references"] = json!([foreign_project]);
+        project["sourceAssemblyPaths"] = json!([root.join("P.dll")]);
+        project["projectReferenceBindings"] =
+            json!([{"projectPath":foreign_project,"assemblyPaths":[foreign]}]);
+        project["assemblyReferences"] = json!([foreign]);
+        project["compilerArgs"] = json!([format!("-r:{}", foreign.display())]);
+        project["referenceBindings"] =
+            json!([{"path":foreign,"identity":"Foreign","exists":true,"isWorkspace":false}]);
+        assert!(Model::from_evaluated(&normalize(&root), &value)
+            .unwrap_err()
+            .to_string()
+            .contains("lacks a binary fingerprint"));
+        value["inputHashes"].as_array_mut().unwrap().push(
+            json!({"path":foreign,"sha256":format!("{:x}",Sha256::digest(b"foreign version one"))}),
+        );
+        assert!(Model::from_evaluated(&normalize(&root), &value)
+            .unwrap()
+            .assembly_ownership_complete());
+        for bad_version in [json!(2), json!(null), json!("1")] {
+            let mut invalid = value.clone();
+            invalid["assemblyOwnershipVersion"] = bad_version;
+            assert!(Model::from_evaluated(&normalize(&root), &invalid)
+                .unwrap_err()
+                .to_string()
+                .contains("ownership version"));
+        }
+        // A false workspace flag must not suppress foreign DLL freshness.
+        value["projects"][0]["referenceBindings"][0]["isWorkspace"] = json!(true);
+        assert!(!Model::from_evaluated(&normalize(&root), &value)
+            .unwrap()
+            .assembly_ownership_complete());
+        fs::write(&foreign, b"foreign version two").unwrap();
+        assert!(Model::from_evaluated(&normalize(&root), &value).is_err());
+        fs::remove_file(&foreign).unwrap();
+        assert!(Model::from_evaluated(&normalize(&root), &value).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
     #[cfg(unix)]
     #[test]

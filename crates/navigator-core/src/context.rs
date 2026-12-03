@@ -127,6 +127,155 @@ impl Project {
     }
 }
 impl Model {
+    pub(crate) fn represented_source_assembly(&self, project: &Project, path: &str) -> bool {
+        if self.assembly_ownership_version != Some(1) {
+            return false;
+        }
+        let Some(reachable) = self.source_project_closure(&project.path) else {
+            return false;
+        };
+        let owners = self
+            .projects
+            .iter()
+            .filter(|p| p.source_assembly_paths.iter().any(|s| s == path))
+            .collect::<Vec<_>>();
+        owners.len() == 1 && reachable.iter().any(|p| p.path == owners[0].path)
+    }
+    /// Source reachability and external exposure are independent certificates.
+    /// Legacy workspace flags cannot close the exports of an unrepresented
+    /// project. Versioned ownership uses evaluated outputs and explicit edge
+    /// provenance, never assembly names or directory/basename guesses.
+    pub(crate) fn assembly_ownership_complete(&self) -> bool {
+        let represented = self
+            .projects
+            .iter()
+            .map(|p| p.path.as_str())
+            .collect::<HashSet<_>>();
+        if self.assembly_ownership_version != Some(1) {
+            return self.assembly_ownership_version.is_none()
+                && self.projects.iter().all(|p| {
+                    p.workspace_assembly_references.is_empty()
+                        && !p
+                            .reference_bindings
+                            .iter()
+                            .any(|r| r["isWorkspace"] == true)
+                        && p.references
+                            .iter()
+                            .all(|r| represented.contains(r.as_str()))
+                });
+        }
+        let owners = |path: &str| {
+            self.projects
+                .iter()
+                .filter(|p| p.source_assembly_paths.iter().any(|s| s == path))
+                .collect::<Vec<_>>()
+        };
+        for project in &self.projects {
+            if project.source_assembly_paths.is_empty()
+                || project.source_assembly_paths.iter().any(|p| {
+                    !std::path::Path::new(p).is_absolute() || crate::project::normalize(p) != *p
+                })
+                || project
+                    .workspace_assembly_references
+                    .iter()
+                    .any(|p| owners(p).len() != 1)
+            {
+                return false;
+            }
+            let Some(reachable) = self.source_project_closure(&project.path) else {
+                return false;
+            };
+            let selected = project.assembly_references.iter().collect::<HashSet<_>>();
+            let directory = std::path::Path::new(&project.path)
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new(""));
+            let compiler_references = project
+                .compiler_args
+                .iter()
+                .filter_map(|arg| {
+                    arg.strip_prefix("-r:")
+                        .or_else(|| arg.strip_prefix("--reference:"))
+                })
+                .map(|path| crate::project::normalize(directory.join(path.trim_matches('"'))))
+                .collect::<HashSet<_>>();
+            if selected.len() != project.assembly_references.len()
+                || selected.len() != project.reference_bindings.len()
+            {
+                return false;
+            }
+            if compiler_references.len() != selected.len()
+                || selected
+                    .iter()
+                    .any(|p| !compiler_references.contains(p.as_str()))
+            {
+                return false;
+            }
+            let mut bound = HashSet::new();
+            for binding in &project.reference_bindings {
+                let (Some(path), Some(workspace)) =
+                    (binding["path"].as_str(), binding["isWorkspace"].as_bool())
+                else {
+                    return false;
+                };
+                if !selected.iter().any(|s| s.as_str() == path) || !bound.insert(path) {
+                    return false;
+                }
+                let source = owners(path);
+                if workspace {
+                    if source.len() != 1 || !reachable.iter().any(|p| p.path == source[0].path) {
+                        return false;
+                    }
+                } else if !source.is_empty() {
+                    return false;
+                }
+            }
+            let mut edges = HashSet::new();
+            for binding in &project.project_reference_bindings {
+                let source = self
+                    .projects
+                    .iter()
+                    .find(|p| p.path == binding.project_path);
+                if !project.references.contains(&binding.project_path)
+                    || !edges.insert(&binding.project_path)
+                    || binding.assembly_paths.iter().any(|p| !selected.contains(p))
+                    || binding.assembly_paths.iter().collect::<HashSet<_>>().len()
+                        != binding.assembly_paths.len()
+                    || source.is_some_and(|owner| {
+                        binding
+                            .assembly_paths
+                            .iter()
+                            .any(|p| !owner.source_assembly_paths.contains(p))
+                    })
+                {
+                    return false;
+                }
+            }
+            for edge in &project.references {
+                if represented.contains(edge.as_str()) {
+                    continue;
+                }
+                let Some(binding) = project
+                    .project_reference_bindings
+                    .iter()
+                    .find(|b| b.project_path == *edge)
+                else {
+                    return false;
+                };
+                if binding.assembly_paths.is_empty()
+                    || binding.assembly_paths.iter().any(|p| {
+                        !project
+                            .reference_bindings
+                            .iter()
+                            .any(|r| r["path"] == *p && r["isWorkspace"] == false)
+                    })
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Source ownership follows the F# graph emitted by Evaluation.workspace.
     /// Foreign project edges remain metadata/reference inputs; ignoring them
     /// here never certifies absence of their namespace or member exports.
@@ -209,6 +358,70 @@ impl Model {
         self.projects
             .iter()
             .flat_map(|p| p.files.iter().map(move |f| (f.as_str(), p)))
+    }
+}
+
+#[cfg(test)]
+mod assembly_ownership_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn foreign_project_metadata_source_exclusions_require_unique_reachable_outputs() {
+        let model: Model = serde_json::from_value(json!({"root":"/","files":[],"exact":true,"diagnostics":[],"assemblyOwnershipVersion":1,
+            "projects":[
+                {"path":"/Caller.fsproj","name":"Caller","files":[],"references":["/Owner.fsproj"],"sourceAssemblyPaths":["/Caller.dll"],"assemblyReferences":["/Owner.dll"],"workspaceAssemblyReferences":["/Owner.dll"],"compilerArgs":["-r:/Owner.dll"],"referenceBindings":[{"path":"/Owner.dll","isWorkspace":true}]},
+                {"path":"/Owner.fsproj","name":"Owner","files":[],"sourceAssemblyPaths":["/Owner.dll"]}
+            ]})).unwrap();
+        assert!(model.assembly_ownership_complete());
+        assert!(model.represented_source_assembly(&model.projects[0], "/Owner.dll"));
+        for fault in [
+            "unreachable",
+            "duplicate-output",
+            "missing-output",
+            "unknown-exclusion",
+            "wrong-edge-owner",
+            "duplicate-edge-image",
+            "legacy",
+        ] {
+            let mut changed = model.clone();
+            match fault {
+                "unreachable" => changed.projects[0].references.clear(),
+                "duplicate-output" => {
+                    let mut duplicate = changed.projects[1].clone();
+                    duplicate.path = "/Another.fsproj".into();
+                    changed.projects.push(duplicate);
+                }
+                "missing-output" => changed.projects[1].source_assembly_paths.clear(),
+                "unknown-exclusion" => changed.projects[0]
+                    .workspace_assembly_references
+                    .push("/Foreign.dll".into()),
+                "wrong-edge-owner" => {
+                    changed.projects[0]
+                        .references
+                        .push("/Another.fsproj".into());
+                    let mut another = changed.projects[1].clone();
+                    another.path = "/Another.fsproj".into();
+                    another.source_assembly_paths = vec!["/Another.dll".into()];
+                    changed.projects.push(another);
+                    changed.projects[0].project_reference_bindings =
+                        vec![crate::project::ProjectReferenceBinding {
+                            project_path: "/Another.fsproj".into(),
+                            assembly_paths: vec!["/Owner.dll".into()],
+                        }];
+                }
+                "duplicate-edge-image" => {
+                    changed.projects[0].project_reference_bindings =
+                        vec![crate::project::ProjectReferenceBinding {
+                            project_path: "/Owner.fsproj".into(),
+                            assembly_paths: vec!["/Owner.dll".into(), "/Owner.dll".into()],
+                        }]
+                }
+                "legacy" => changed.assembly_ownership_version = None,
+                _ => unreachable!(),
+            }
+            assert!(!changed.assembly_ownership_complete(), "{fault}");
+        }
     }
 }
 
@@ -736,6 +949,8 @@ mod tests {
             items: vec![],
             assembly_references: vec![],
             workspace_assembly_references: vec![],
+            source_assembly_paths: vec![],
+            project_reference_bindings: vec![],
             defines: vec![],
             target_framework: String::new(),
             configuration: String::new(),
@@ -749,6 +964,7 @@ mod tests {
             exact: true,
         };
         let mut model = Model {
+            assembly_ownership_version: None,
             validation_metrics: Default::default(),
             root: "/".into(),
             projects: vec![

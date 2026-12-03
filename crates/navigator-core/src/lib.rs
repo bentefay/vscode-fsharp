@@ -214,6 +214,7 @@ impl Workspace {
         );
         let mode = Mode::parse(p.get("mode").and_then(Value::as_str).unwrap_or("indexed"))?;
         let model = Model {
+            assembly_ownership_version: None,
             validation_metrics: Default::default(),
             root: root.clone(),
             projects: Vec::new(),
@@ -759,6 +760,9 @@ impl Workspace {
             return Ok(true);
         }
         if self.model.projects.is_empty() {
+            return Ok(false);
+        }
+        if !self.model.assembly_ownership_complete() {
             return Ok(false);
         }
         let Some(path) = self.builtin_path.clone() else {

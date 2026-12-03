@@ -4015,6 +4015,7 @@ impl Extractor<'_> {
                             parameters,
                             supported,
                             accessibility: declaration_accessibility(header, self.source).into(),
+                            member_accessibility: member_accessibility(header, self.source).into(),
                         });
                     }
                 } else if matches!(

@@ -8,16 +8,32 @@ duplicate project variants and multiple reachable owners still prevent exact
 selection. This boundary says nothing about foreign namespace, AutoOpen or
 member exports; their existing metadata coverage and freshness checks remain.
 
+Evaluated ownership version 1 records each represented project's exact output
+paths and each project-reference edge's selected assembly paths. Only a unique,
+reachable represented source owner can exclude an image from metadata coverage.
+The selected reference set must match the compiler arguments, and an external
+edge needs explicit selected-image provenance and live binary fingerprints.
+Legacy workspace flags, omitted edges, conflicting owners, unknown versions,
+and uncovered selected images do not certify absence of foreign exports.
+An inventory row marked source-owned cannot cover an external reference even
+when its separate workspace exclusion list omits that row. This coverage guard
+is independent of traversal through foreign edges to represented source owners.
+
 The indexed method path distinguishes a bound receiver value from a static type
 qualifier. A bound value cannot fall through to a same-spelled type. Instance
 calls require a positively resolved source class owner, no generic owner or
-unresolved base, an ordinary supported member family, public accessibility and
+unresolved base, an ordinary supported member family, a public member on an
+accessible owner and
 matching argument/parameter identities. The current argument envelope is one
 literal string or unsuffixed int32 with a closed primitive abbreviation/type
 inventory. A single member name does not establish applicability: an inapplicable
 instance member can leave extension lookup relevant. Unknown arguments,
 shadowed primitive annotations, unsupported competing overloads and inaccessible
 members refuse. Existing static-call behavior retains its separate contract.
+Member accessibility is recorded separately from the enclosing type's
+accessibility: a public member of a private type is usable where that type is
+accessible. A genuinely private member and an owner outside its private scope
+still refuse.
 
 These are indexed definitions, not a new document-only inference fallback.
 Reference-domain completeness remains a separate obligation. In particular,
@@ -34,6 +50,11 @@ primitive shadowing, accessibility, inheritance, unsupported overloads,
 current unsaved versions, shifted target ranges, stale versions, close and restart.
 Actual project adoption and editor navigation require their separate packaged
 source gates; generic fixture success does not establish application coverage.
+`cli/bin/run test foreign-coverage` checks the authored wrong-earlier-type
+regression, intrinsic-annotation uncertainty, unique reachable source ownership,
+explicit edge and compiler selection, selected-image fingerprints and inventory
+exclusions across clean, dirty, stale and restart states. Foreign-type and
+intrinsic-shadow controls are refusal obligations, not successful navigation.
 
 Foreground-limit refusals include `foregroundWork`: request-local charged
 entries, source reads/bytes, parses and certificate reads/visits, their unchanged

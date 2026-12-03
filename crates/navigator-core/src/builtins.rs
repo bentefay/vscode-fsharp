@@ -259,6 +259,11 @@ impl Environment {
         // on disk; their in-process forms do not keep a second JSON object tree.
         let mut references: HashMap<String, HashSet<String>> = HashMap::new();
         for entry in data["referenceBindings"].as_array().into_iter().flatten() {
+            // An excluded source-owned image is not external export coverage,
+            // even if a malformed inventory omits it from workspaceAssemblies.
+            if entry["isWorkspace"] == true {
+                continue;
+            }
             if let (Some(path), Some(identity)) =
                 (entry["path"].as_str(), entry["identity"].as_str())
             {

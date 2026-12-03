@@ -236,6 +236,7 @@ pub struct MethodDeclaration {
     pub is_static: bool,
     pub parameters: Vec<DeclaredParameterType>,
     pub accessibility: String,
+    pub member_accessibility: String,
     pub supported: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]

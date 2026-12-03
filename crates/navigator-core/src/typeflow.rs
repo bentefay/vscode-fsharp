@@ -991,7 +991,7 @@ impl Workspace {
         for method in methods {
             if !method.supported
                 || method.is_static != static_access
-                || (!static_access && method.accessibility != "public")
+                || (!static_access && method.member_accessibility != "public")
                 || method.parameters.len() != 1
                 || !self.nominal_accessible(
                     &identity.path,
@@ -5519,6 +5519,230 @@ mod tests {
         fs::remove_dir_all(path).unwrap();
     }
     #[test]
+    fn foreign_project_metadata_omission_cannot_certify_an_earlier_source_type() {
+        let (path, mut ws) =
+            workspace("module Consumer\nopen First\nopen Foreign\nlet read (value:Tag) = value\n");
+        let earlier = path.join("Source.fs");
+        fs::write(&earlier, "module First\ntype Tag = { Value:int }\n").unwrap();
+        fs::write(
+            path.join("Foreign.cs"),
+            "namespace Foreign;\npublic class Tag {}\n",
+        )
+        .unwrap();
+        fs::write(path.join("Foreign.csproj"), "<Project/>").unwrap();
+        fs::write(
+            path.join("Owner.fsproj"),
+            "<Project><ItemGroup><Compile Include=\"Source.fs\"/></ItemGroup></Project>",
+        )
+        .unwrap();
+        fs::write(path.join("Main.fsproj"), "<Project><ItemGroup><ProjectReference Include=\"Owner.fsproj\"/><ProjectReference Include=\"Foreign.csproj\"/><Compile Include=\"Main.fs\"/></ItemGroup></Project>").unwrap();
+        certify_type_names(&path, &mut ws, json!({}));
+        let foreign = path.join("Foreign.dll");
+        fs::write(
+            &foreign,
+            b"fixture Foreign.Tag export omitted by legacy producer",
+        )
+        .unwrap();
+        let caller = ws
+            .model
+            .projects
+            .iter_mut()
+            .find(|p| p.path.ends_with("/Main.fsproj"))
+            .unwrap();
+        caller
+            .workspace_assembly_references
+            .push(foreign.to_string_lossy().into_owned());
+        caller
+            .reference_bindings
+            .push(json!({"path":foreign,"identity":"Foreign","isWorkspace":true,"exists":true}));
+        let environment_path = ws.builtin_path.as_ref().unwrap();
+        let mut environment: Value =
+            serde_json::from_slice(&fs::read(environment_path).unwrap()).unwrap();
+        environment["workspaceAssemblies"] = json!([foreign]);
+        fs::write(environment_path, environment.to_string()).unwrap();
+        let answer = query(&mut ws, &path, "navigation/definition", 3, 16);
+        let forbidden = json!([{"uri":project::uri(earlier.to_str().unwrap()),"range":{"start":{"line":1,"character":5},"end":{"line":1,"character":8}}}]);
+        assert!(
+            !(answer["completeness"] == "exact" && answer["locations"] == forbidden),
+            "Foreign.Tag at Foreign.cs1:13-16 must not resolve to earlier First.Tag: {answer}"
+        );
+        assert_ne!(answer["completeness"], "exact", "No external source target is available in this deliberately omitted inventory: {answer}");
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn foreign_project_metadata_omission_cannot_certify_intrinsic_method_arguments() {
+        let source = "module Main\nopen Foreign\ntype Journal() =\n    member _.Append(value:string) = ()\nlet write (log:Journal) = log.Append \"entry\"\n";
+        let (path, mut ws) = workspace(source);
+        fs::write(path.join("Foreign.csproj"), "<Project/>").unwrap();
+        fs::write(
+            path.join("Foreign.cs"),
+            "namespace Foreign;\npublic class @string {}\n",
+        )
+        .unwrap();
+        fs::write(path.join("Main.fsproj"), "<Project><ItemGroup><ProjectReference Include=\"Foreign.csproj\"/><Compile Include=\"Main.fs\"/></ItemGroup></Project>").unwrap();
+        certify_string_environment(&path, &mut ws);
+        let foreign = path.join("Foreign.dll");
+        fs::write(&foreign, b"fixture foreign primitive-shadow export").unwrap();
+        ws.model.projects[0]
+            .workspace_assembly_references
+            .push(foreign.to_string_lossy().into_owned());
+        ws.model.projects[0]
+            .reference_bindings
+            .push(json!({"path":foreign,"identity":"Foreign","isWorkspace":true}));
+        let environment_path = ws.builtin_path.clone().unwrap();
+        let mut environment: Value =
+            serde_json::from_slice(&fs::read(&environment_path).unwrap()).unwrap();
+        environment["workspaceAssemblies"] = json!([foreign]);
+        fs::write(environment_path, environment.to_string()).unwrap();
+        let answer = query(&mut ws, &path, "navigation/definition", 4, 30);
+        assert_ne!(answer["completeness"], "exact", "An omitted foreign string type cannot prove string-literal applicability at Append3:13-19: {answer}");
+        // This is a refusal obligation, not a compiler-validated extension target.
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn foreign_project_metadata_external_coverage_is_live_and_edge_specific() {
+        use sha2::{Digest, Sha256};
+        for fault in [
+            "none",
+            "exports",
+            "missing-edge",
+            "missing-image",
+            "workspace-flag",
+            "environment-workspace-flag",
+            "omitted-compiler-reference",
+            "changed-dll",
+            "removed-dll",
+            "unknown-version",
+        ] {
+            let source =
+                "module Consumer\nopen First\nopen Foreign\nlet read (value:Tag) = value\n";
+            let (path, mut ws) = workspace(source);
+            let earlier = path.join("Source.fs");
+            fs::write(&earlier, "module First\ntype Tag = { Value:int }\n").unwrap();
+            let foreign_project = path.join("Foreign.csproj");
+            fs::write(&foreign_project, "<Project/>").unwrap();
+            fs::write(path.join("Main.fsproj"), "<Project><ItemGroup><Compile Include=\"Source.fs\"/><Compile Include=\"Main.fs\"/><ProjectReference Include=\"Foreign.csproj\"/></ItemGroup></Project>").unwrap();
+            certify_type_names(&path, &mut ws, json!({}));
+            let foreign = path.join("Foreign.dll");
+            fs::write(&foreign, b"certified fixture Foreign.Other").unwrap();
+            ws.model.assembly_ownership_version = Some(1);
+            let caller = &mut ws.model.projects[0];
+            caller.source_assembly_paths =
+                vec![path.join("Main.dll").to_string_lossy().into_owned()];
+            caller.reference_bindings.push(
+                json!({"path":foreign,"identity":"Foreign","isWorkspace":false,"exists":true}),
+            );
+            caller.assembly_references = caller
+                .reference_bindings
+                .iter()
+                .map(|b| b["path"].as_str().unwrap().to_string())
+                .collect();
+            caller.compiler_args = caller
+                .assembly_references
+                .iter()
+                .map(|p| format!("-r:{p}"))
+                .collect();
+            caller.project_reference_bindings = vec![project::ProjectReferenceBinding {
+                project_path: foreign_project.to_string_lossy().into_owned(),
+                assembly_paths: vec![foreign.to_string_lossy().into_owned()],
+            }];
+            let environment_path = ws.builtin_path.clone().unwrap();
+            let mut environment: Value =
+                serde_json::from_slice(&fs::read(&environment_path).unwrap()).unwrap();
+            environment["referenceBindings"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"path":foreign,"identity":"Foreign","isWorkspace":false}));
+            environment["inputHashes"].as_array_mut().unwrap().push(json!({"path":foreign,"sha256":format!("{:x}",Sha256::digest(fs::read(&foreign).unwrap()))}));
+            environment["scopeNames"]["Foreign"] =
+                json!([{"kind":"namespace","sourceFullName":"Foreign"}]);
+            fs::write(&environment_path, environment.to_string()).unwrap();
+            let expected = json!([{"uri":project::uri(earlier.to_str().unwrap()),"range":{"start":{"line":1,"character":5},"end":{"line":1,"character":8}}}]);
+            let baseline = query(&mut ws, &path, "navigation/definition", 3, 16);
+            assert_eq!(
+                baseline["completeness"], "exact",
+                "{fault} baseline: {baseline}"
+            );
+            assert_eq!(baseline["locations"], expected);
+            match fault {
+                "exports" => {
+                    environment["typeNames"]["Tag"] = json!([{"sourceFullName":"Foreign.Tag","genericArity":0,"identity":{"fullName":"Foreign.Tag","assemblyPath":foreign,"assemblyName":"Foreign"},"isNominal":true}]);
+                    fs::write(&environment_path, environment.to_string()).unwrap();
+                }
+                "missing-edge" => ws.model.projects[0].project_reference_bindings.clear(),
+                "missing-image" => ws.model.projects[0].project_reference_bindings[0]
+                    .assembly_paths
+                    .clear(),
+                "workspace-flag" => {
+                    ws.model.projects[0].reference_bindings[1]["isWorkspace"] = json!(true)
+                }
+                "omitted-compiler-reference" => ws.model.projects[0]
+                    .compiler_args
+                    .push(format!("-r:{}", path.join("Hidden.dll").display())),
+                "environment-workspace-flag" => {
+                    environment["referenceBindings"][1]["isWorkspace"] = json!(true);
+                    environment["inputHashes"]
+                        .as_array_mut()
+                        .unwrap()
+                        .retain(|input| input["path"] != foreign.to_string_lossy().as_ref());
+                    fs::write(&environment_path, environment.to_string()).unwrap();
+                }
+                "changed-dll" => fs::write(&foreign, b"changed foreign export bytes").unwrap(),
+                "removed-dll" => fs::remove_file(&foreign).unwrap(),
+                "unknown-version" => ws.model.assembly_ownership_version = Some(2),
+                _ => {}
+            }
+            // Clean repeated, dirty and restarted requests re-establish the domain.
+            for epoch in 0..3 {
+                let line = if epoch == 1 { 4 } else { 3 };
+                match ws.dispatch(
+                    "navigation/definition",
+                    &json!({"path":path.join("Main.fs"),"line":line,"character":16}),
+                ) {
+                    Ok(answer) if fault == "none" => {
+                        assert_eq!(answer["completeness"], "exact", "{epoch}: {answer}");
+                        assert_eq!(answer["locations"], expected);
+                    }
+                    Ok(answer) => {
+                        assert_ne!(answer["completeness"], "exact", "{fault}/{epoch}: {answer}")
+                    }
+                    Err(error) => {
+                        assert!(
+                            matches!(fault, "changed-dll" | "removed-dll"),
+                            "{fault}/{epoch}: {error:#}"
+                        );
+                        assert!(
+                            error.to_string().contains("Import environment is stale")
+                                || error
+                                    .downcast_ref::<std::io::Error>()
+                                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+                            "Real stale/missing input diagnostics must survive: {error:#}"
+                        );
+                    }
+                }
+                if epoch == 0 {
+                    ws.dispatch("document/open", &json!({"path":path.join("Main.fs"),"text":format!("// current\n{source}"),"version":2})).unwrap();
+                }
+                if epoch == 1 {
+                    assert!(ws.dispatch("navigation/definition", &json!({"path":path.join("Main.fs"),"line":4,"character":16,"documentVersion":1})).is_err());
+                    let model = ws.model.clone();
+                    drop(ws);
+                    ws = Workspace::open(&json!({"root":path})).unwrap();
+                    ws.ensure_model().unwrap();
+                    ws.model = model;
+                    ws.builtin_path = Some(environment_path.clone());
+                }
+            }
+            drop(ws);
+            fs::remove_dir_all(path).unwrap();
+        }
+    }
+
+    #[test]
     fn document_metadata_project_edges_preserve_selected_source_owner() {
         for reverse in [false, true] {
             let (path, mut ws) =
@@ -5542,6 +5766,32 @@ mod tests {
                 .collect::<String>();
             fs::write(path.join("Main.fsproj"), format!("<Project><ItemGroup>{references}<Compile Include=\"Main.fs\"/></ItemGroup></Project>")).unwrap();
             certify_type_names(&path, &mut ws, json!({}));
+            ws.model.assembly_ownership_version = Some(1);
+            for project in &mut ws.model.projects {
+                project.source_assembly_paths = vec![std::path::Path::new(&project.path)
+                    .with_extension("dll")
+                    .to_string_lossy()
+                    .into_owned()];
+                project.assembly_references = project
+                    .reference_bindings
+                    .iter()
+                    .map(|b| b["path"].as_str().unwrap().to_string())
+                    .collect();
+                project.compiler_args = project
+                    .assembly_references
+                    .iter()
+                    .map(|p| format!("-r:{p}"))
+                    .collect();
+                if project.path.ends_with("/Main.fsproj") {
+                    project.project_reference_bindings = vec![project::ProjectReferenceBinding {
+                        project_path: path.join("Metadata.csproj").to_string_lossy().into_owned(),
+                        assembly_paths: vec![path
+                            .join("Certificate.dll")
+                            .to_string_lossy()
+                            .into_owned()],
+                    }];
+                }
+            }
             let answer = query(&mut ws, &path, "navigation/definition", 1, 33);
             assert_eq!(answer["completeness"], "exact", "{answer}");
             assert_eq!(
@@ -6988,6 +7238,69 @@ mod tests {
             json!({"string":[{"genericArity":0,"identity":id,"sourceFullName":"Microsoft.FSharp.Core.string","isAbbreviation":true}]}),
             json!({"string":[{"genericArity":0,"identity":id,"isBuiltin":true,"canonicalType":{"identity":{"fullName":"System.String"}}}]}),
         );
+    }
+
+    #[test]
+    fn instance_method_public_member_of_private_type_is_accessible_in_its_module() {
+        let source = "module Main\ntype private Journal() =\n    member _.Append(value:string) = ()\nlet write (log:Journal) = log.Append \"entry\"\n";
+        let (path, mut ws) = workspace(source);
+        certify_string_environment(&path, &mut ws);
+        let answer = query(&mut ws, &path, "navigation/definition", 3, 30);
+        assert_eq!(answer["completeness"], "exact", "{answer}");
+        assert_eq!(
+            answer["locations"],
+            json!([{"uri":project::uri(path.join("Main.fs").to_str().unwrap()),"range":{"start":{"line":2,"character":13},"end":{"line":2,"character":19}}}])
+        );
+        ws.dispatch("document/open", &json!({"path":path.join("Main.fs"),"text":format!("// current\n{source}"),"version":2})).unwrap();
+        let dirty = ws
+            .dispatch(
+                "navigation/definition",
+                &json!({"path":path.join("Main.fs"),"line":4,"character":30,"documentVersion":2}),
+            )
+            .unwrap();
+        assert_eq!(dirty["completeness"], "exact", "{dirty}");
+        assert_eq!(
+            dirty["locations"][0]["range"],
+            json!({"start":{"line":3,"character":13},"end":{"line":3,"character":19}})
+        );
+        assert!(ws
+            .dispatch(
+                "navigation/definition",
+                &json!({"path":path.join("Main.fs"),"line":4,"character":30,"documentVersion":1})
+            )
+            .is_err());
+        ws.dispatch("document/close", &json!({"path":path.join("Main.fs")}))
+            .unwrap();
+        assert_eq!(
+            query(&mut ws, &path, "navigation/definition", 3, 30)["locations"],
+            answer["locations"]
+        );
+        drop(ws);
+        let mut ws = Workspace::open(&json!({"root":path})).unwrap();
+        certify_string_environment(&path, &mut ws);
+        assert_eq!(
+            query(&mut ws, &path, "navigation/definition", 3, 30)["locations"],
+            answer["locations"]
+        );
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn instance_method_private_member_and_inaccessible_owner_still_refuse() {
+        for source in [
+            "module Main\ntype Journal() =\n    member private _.Append(value:string) = ()\ntype Other(log:Journal) =\n    member _.Run() = log.Append \"entry\"\n",
+            "module Main\ntype private Journal() =\n    member private _.Append(value:string) = ()\nlet write (log:Journal) = log.Append \"entry\"\n",
+            "module Main\nmodule Owner =\n    type private Journal() =\n        member _.Append(value:string) = ()\nmodule Consumer =\n    let write (log:Owner.Journal) = log.Append \"entry\"\n",
+        ] {
+            let (path, mut ws) = workspace(source);
+            certify_string_environment(&path, &mut ws);
+            let (line, text) = source.lines().enumerate().last().unwrap();
+            let answer = query(&mut ws, &path, "navigation/definition", line, text.rfind("Append").unwrap());
+            assert_ne!(answer["completeness"], "exact", "{source}\n{answer}");
+            drop(ws);
+            fs::remove_dir_all(path).unwrap();
+        }
     }
 
     #[test]
