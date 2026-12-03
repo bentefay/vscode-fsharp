@@ -5796,6 +5796,66 @@ mod tests {
     }
 
     #[test]
+    fn foreign_project_metadata_legacy_binding_rows_do_not_define_import_order() {
+        use sha2::{Digest, Sha256};
+        let (path, mut ws) = workspace("module Main\nlet value = 1\n");
+        fs::write(
+            path.join("Other.fsproj"),
+            "<Project><ItemGroup><Compile Include=\"Main.fs\"/></ItemGroup></Project>",
+        )
+        .unwrap();
+        certify_type_names(&path, &mut ws, json!({}));
+        let extra = path.join("Other.dll");
+        fs::write(&extra, b"second selected image").unwrap();
+        for project in &mut ws.model.projects {
+            project
+                .assembly_references
+                .push(extra.to_string_lossy().into_owned());
+            project
+                .compiler_args
+                .push(format!("-r:{}", extra.display()));
+            project
+                .reference_bindings
+                .push(json!({"path":extra,"identity":"Other","isWorkspace":false}));
+        }
+        let inventory = ws.builtin_path.clone().unwrap();
+        let mut env: Value = serde_json::from_slice(&fs::read(&inventory).unwrap()).unwrap();
+        env["referenceBindings"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"path":extra,"identity":"Other","isWorkspace":false}));
+        env["inputHashes"].as_array_mut().unwrap().push(json!({"path":extra,"sha256":format!("{:x}",Sha256::digest(fs::read(&extra).unwrap()))}));
+        fs::write(inventory, env.to_string()).unwrap();
+        assert!(
+            ws.ensure_builtins(path.join("Main.fs").to_str().unwrap())
+                .unwrap(),
+            "Identical ordered selections retain legacy applicability"
+        );
+        ws.type_proofs = Default::default();
+        ws.model.projects[1].reference_bindings.reverse();
+        assert!(
+            ws.ensure_builtins(path.join("Main.fs").to_str().unwrap())
+                .unwrap(),
+            "Binding row serialization order does not change compiler selection"
+        );
+        ws.model.projects[1].reference_bindings.reverse();
+        ws.type_proofs = Default::default();
+        ws.model.projects[1].assembly_references.reverse();
+        ws.model.projects[1].compiler_args.reverse();
+        assert!(
+            ws.model.assembly_ownership_complete(),
+            "Each individual compiler/model vector is consistent"
+        );
+        assert!(
+            !ws.ensure_builtins(path.join("Main.fs").to_str().unwrap())
+                .unwrap(),
+            "Equal binding rows cannot hide different effective compiler order across projects"
+        );
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
     fn foreign_project_metadata_project_context_index_keeps_linked_imports_distinct() {
         use sha2::{Digest, Sha256};
         let source = "module Consumer\nopen First\nopen Foreign\nlet readTag (value:Tag) = value\nlet readOther (value:Other) = value\n";

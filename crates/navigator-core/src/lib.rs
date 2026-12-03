@@ -905,24 +905,34 @@ impl Workspace {
         {
             return Ok(false);
         }
-        // Legacy inventories have no project selector. They are applicable
-        // only when every project selects the same external compiler bindings;
-        // a union can otherwise inject exports from another compilation.
-        fn external(project: &project::Project) -> Vec<(&Value, &Value)> {
-            project
+        // Legacy inventories have no project selector. Both compiler order
+        // and source exclusions must agree before sharing one import domain.
+        // Binding row serialization order is irrelevant: look up each identity
+        // in the already-validated effective compiler vector's order.
+        fn selection(project: &project::Project) -> (&[String], &[String], Vec<&Value>) {
+            let bindings = project
                 .reference_bindings
                 .iter()
-                .filter(|r| r["isWorkspace"] != true)
-                .map(|r| (&r["path"], &r["identity"]))
-                .collect::<Vec<_>>()
+                .filter_map(|row| row["path"].as_str().map(|path| (path, row)))
+                .collect::<HashMap<_, _>>();
+            let identities = project
+                .assembly_references
+                .iter()
+                .map(|path| &bindings[path.as_str()]["identity"])
+                .collect();
+            (
+                &project.assembly_references,
+                &project.workspace_assembly_references,
+                identities,
+            )
         }
-        let selected = external(&self.model.projects[0]);
+        let selected = selection(&self.model.projects[0]);
         if self
             .model
             .projects
             .iter()
             .skip(1)
-            .any(|p| external(p) != selected)
+            .any(|p| selection(p) != selected)
         {
             return Ok(false);
         }
