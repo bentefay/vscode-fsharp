@@ -259,7 +259,18 @@ pub(crate) fn parse_document(source: &str) -> ParsedFile {
 }
 
 fn parse_impl(source: &str, signature: bool) -> ParsedFile {
-    parse_impl_with_projection(source, signature, true, false)
+    // Include extraction and nested recovery in the same operation budget.
+    // Projection may need more time, but cannot reset work or recursion limits.
+    let _budget = crate::document_budget::Scope::indexed(Duration::from_millis(env_limit(
+        "FSHARP_NAVIGATOR_PARSE_MS",
+        1500,
+    )));
+    let parsed = parse_impl_with_projection(source, signature, true, false);
+    if let Some(reason) = crate::document_budget::reason() {
+        unavailable(source, reason)
+    } else {
+        parsed
+    }
 }
 fn parse_impl_with_projection(
     source: &str,
@@ -267,6 +278,9 @@ fn parse_impl_with_projection(
     allow_projection: bool,
     document: bool,
 ) -> ParsedFile {
+    if source.len() > 8 * 1024 * 1024 {
+        return unavailable(source, "Syntax input exceeds its byte budget");
+    }
     let mut parser = Parser::new();
     let language = if signature {
         tree_sitter_fsharp::LANGUAGE_SIGNATURE
@@ -301,7 +315,13 @@ fn parse_impl_with_projection(
     } else {
         configured_growth
     };
-    let max_rss = env_limit("FSHARP_NAVIGATOR_PARSE_RSS_MB", 96) * 1024 * 1024;
+    // The index and prepared context contribute to process residency before
+    // parsing starts. Charge this operation's growth, not that unrelated base.
+    // Retain an explicitly configured absolute admission guard for diagnostics.
+    let max_rss = std::env::var("FSHARP_NAVIGATOR_PARSE_RSS_MB")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(|mb| mb.saturating_mul(1024 * 1024));
     let configured_time = env_limit(
         "FSHARP_NAVIGATOR_PARSE_MS",
         if projection.is_some() { 1500 } else { 250 },
@@ -331,7 +351,7 @@ fn parse_impl_with_projection(
             return ControlFlow::Break(());
         }
         if let Some(rss) = rss_bytes() {
-            if (!document && rss > max_rss)
+            if (!document && max_rss.is_some_and(|limit| rss > limit))
                 || initial_rss.is_some_and(|initial| rss.saturating_sub(initial) > max_growth)
             {
                 exhausted = Some("Syntax parse exceeded its resident-memory budget");
@@ -352,19 +372,32 @@ fn parse_impl_with_projection(
     };
     // Check depth iteratively before any recursive syntax helper sees the tree.
     // This visits all children, including punctuation; no recovered subtree can
-    // bypass the bound. Other parser modes keep their existing guards.
-    if document {
+    // bypass the bound. Indexed input has a larger, still finite tree budget.
+    {
+        let (max_depth, max_nodes) = if document {
+            (64, 50_000)
+        } else {
+            (128, 200_000)
+        };
         let mut pending = vec![(tree.root_node(), 0usize)];
         let mut nodes = 0usize;
         while let Some((node, depth)) = pending.pop() {
             nodes += 1;
-            if depth > 64 || nodes > 50_000 {
-                crate::document_budget::stop(if depth > 64 {
-                    "document-depth-budget"
+            if depth > max_depth || nodes > max_nodes {
+                crate::document_budget::stop(if depth > max_depth {
+                    if document {
+                        "document-depth-budget"
+                    } else {
+                        "syntax-depth-budget"
+                    }
                 } else {
-                    "document-node-budget"
+                    if document {
+                        "document-node-budget"
+                    } else {
+                        "syntax-node-budget"
+                    }
                 });
-                return unavailable(source, "Document syntax depth/node budget exhausted");
+                return unavailable(source, "Syntax depth/node budget exhausted");
             }
             if !crate::document_budget::spend(node.child_count() as usize + 1) {
                 return unavailable(source, "Document extraction budget exhausted");
@@ -667,6 +700,16 @@ fn parse_impl_with_projection(
     x.parsed.reasons.sort();
     x.parsed.reasons.dedup();
     x.parsed.supported = x.parsed.uncertain.is_empty();
+    if !document
+        && initial_rss.is_some_and(|initial| {
+            rss_bytes().is_some_and(|rss| rss.saturating_sub(initial) > max_growth)
+        })
+    {
+        return unavailable(
+            source,
+            "Syntax extraction exceeded its resident-memory growth budget",
+        );
+    }
     x.parsed
 }
 
@@ -684,6 +727,17 @@ fn env_limit(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 fn rss_bytes() -> Option<u64> {
+    #[cfg(test)]
+    if let Some(value) = TEST_RSS.with(|sample| {
+        let mut sample = sample.borrow_mut();
+        sample.as_mut().map(|(initial, current, calls)| {
+            let value = if *calls == 0 { *initial } else { *current };
+            *calls += 1;
+            value
+        })
+    }) {
+        return Some(value);
+    }
     #[cfg(target_os = "linux")]
     {
         let status = std::fs::read_to_string("/proc/self/status").ok()?;
@@ -699,6 +753,31 @@ fn rss_bytes() -> Option<u64> {
     #[cfg(not(target_os = "linux"))]
     {
         None
+    }
+}
+#[cfg(test)]
+thread_local! {
+    static TEST_RSS: std::cell::RefCell<Option<(u64, u64, usize)>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+pub(crate) struct TestRss;
+#[cfg(test)]
+impl TestRss {
+    pub(crate) fn new(initial: u64, current: u64) -> Self {
+        TEST_RSS.with(|sample| {
+            assert!(sample.borrow().is_none());
+            *sample.borrow_mut() = Some((initial, current, 0));
+        });
+        Self
+    }
+    fn samples(&self) -> usize {
+        TEST_RSS.with(|sample| sample.borrow().unwrap().2)
+    }
+}
+#[cfg(test)]
+impl Drop for TestRss {
+    fn drop(&mut self) {
+        TEST_RSS.with(|sample| *sample.borrow_mut() = None);
     }
 }
 fn unavailable(source: &str, reason: &str) -> ParsedFile {
@@ -5664,6 +5743,91 @@ fn is_type_node(k: &str) -> bool {
 mod tests {
     use super::*;
     #[test]
+    fn document_indexed_parse_does_not_charge_unrelated_process_residency() {
+        for signature in [false, true] {
+            let mut source = if signature {
+                "module M\nval target: int -> int\n".to_owned()
+            } else {
+                "module M\nlet target input = input\n".to_owned()
+            };
+            for n in 0..400 {
+                source.push_str(&if signature {
+                    format!("val item{n}: int\n")
+                } else {
+                    format!("let item{n} input = input\n")
+                });
+            }
+            let rss = TestRss::new(256 * 1024 * 1024, 257 * 1024 * 1024);
+            let parsed = if signature {
+                parse_signature(&source)
+            } else {
+                parse(&source)
+            };
+            assert!(rss.samples() > 1, "the parser must sample during work");
+            let declaration = parsed
+                .declarations
+                .iter()
+                .find(|d| d.name == "target")
+                .unwrap_or_else(|| panic!("missing authored target: {:?}", parsed.reasons));
+            assert_eq!(
+                serde_json::json!(parsed.tokens[declaration.token].range()),
+                serde_json::json!({"start":{"line":1,"character":4},"end":{"line":1,"character":10}})
+            );
+        }
+    }
+    #[test]
+    fn document_indexed_parse_retains_growth_tree_work_time_and_cancellation_guards() {
+        let mut source = "module M\nlet target input = input\n".to_owned();
+        for n in 0..400 {
+            source.push_str(&format!("let item{n} input = input\n"));
+        }
+        {
+            let _rss = TestRss::new(256 * 1024 * 1024, 400 * 1024 * 1024);
+            let parsed = parse(&source);
+            assert!(parsed.tokens.is_empty() && !parsed.supported);
+            assert!(
+                parsed.reasons.iter().any(|r| r.contains("resident-memory")),
+                "{:?}",
+                parsed.reasons
+            );
+        }
+        let nested = format!(
+            "module M\nlet nested = {}1{}\n",
+            "(".repeat(200),
+            ")".repeat(200)
+        );
+        let parsed = parse(&nested);
+        assert!(parsed.tokens.is_empty() && !parsed.supported);
+        assert!(
+            parsed.reasons.iter().any(|r| r.contains("depth")),
+            "{:?}",
+            parsed.reasons
+        );
+        {
+            let _scope = crate::document_budget::Scope::indexed(Duration::from_secs(5));
+            assert!(!crate::document_budget::spend(1_000_001));
+            let parsed = parse(&source);
+            assert!(parsed.tokens.is_empty() && !parsed.supported);
+            assert_eq!(parsed.reasons, ["syntax-work-budget"]);
+        }
+        {
+            let _scope = crate::document_budget::Scope::indexed(Duration::ZERO);
+            let parsed = parse(&source);
+            assert!(parsed.tokens.is_empty() && !parsed.supported);
+            assert_eq!(parsed.reasons, ["syntax-time-budget"]);
+        }
+        let token = crate::cancellation::CancellationToken::new();
+        token.cancel();
+        let _scope = token.enter();
+        let parsed = parse(&source);
+        assert!(parsed.tokens.is_empty() && !parsed.supported);
+        assert!(
+            parsed.reasons.iter().any(|r| r.contains("cancelled")),
+            "{:?}",
+            parsed.reasons
+        );
+    }
+    #[test]
     fn trailing_lambda_documentation_keeps_structural_pattern_candidates() {
         let source = "module M\nlet memoize f =\n    fun n ->\n        lock f (fun _ ->\n            match f n with\n            | true, res -> res\n            | _ ->\n                let res = 0\n                res)\n\n/// Next declaration\nlet next = 1\n";
         let p = parse(source);
@@ -8645,7 +8809,12 @@ type Factory =
         assert!(!capped.operator_proofs_complete);
         let many_uses = format!("module M\n{}", "let value = 1 +++ 2\n".repeat(2049));
         let capped_uses = parse(&many_uses);
-        assert_eq!(capped_uses.operator_uses.len(), 2048);
+        assert_eq!(
+            capped_uses.operator_uses.len(),
+            2048,
+            "{:?}",
+            capped_uses.reasons
+        );
         assert!(!capped_uses.operator_proofs_complete);
         assert!(
             !parse("module M\n#if ACTIVE\nlet (+++) a b = a+b\n#endif\n").operator_proofs_complete

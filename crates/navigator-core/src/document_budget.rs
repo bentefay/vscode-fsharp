@@ -1,6 +1,7 @@
 //! Cooperative budget shared by every parse/extraction/lookup in one document
 //! operation. Thread-local scope follows the synchronous native request; nested
-//! owner queries cannot reset it. Indexed parsing outside this scope is unchanged.
+//! owner queries cannot reset it. Indexed parses enter their own bounded scope
+//! when there is no narrower document operation already in progress.
 use std::{
     cell::RefCell,
     time::{Duration, Instant},
@@ -10,11 +11,20 @@ struct Budget {
     started: Instant,
     remaining: usize,
     reason: Option<&'static str>,
+    time_limit: Duration,
+    time_reason: &'static str,
+    work_reason: &'static str,
 }
 thread_local! { static CURRENT: RefCell<Option<Budget>> = const { RefCell::new(None) }; }
 pub(crate) struct Scope(bool);
 impl Scope {
     pub(crate) fn enter() -> Self {
+        Self::with_limits(500_000, Duration::from_millis(150), true)
+    }
+    pub(crate) fn indexed(time_limit: Duration) -> Self {
+        Self::with_limits(1_000_000, time_limit, false)
+    }
+    fn with_limits(units: usize, time_limit: Duration, document: bool) -> Self {
         Self(CURRENT.with(|c| {
             let mut c = c.borrow_mut();
             if c.is_some() {
@@ -22,8 +32,19 @@ impl Scope {
             } else {
                 *c = Some(Budget {
                     started: Instant::now(),
-                    remaining: 500_000,
+                    remaining: units,
                     reason: None,
+                    time_limit,
+                    time_reason: if document {
+                        "document-time-budget"
+                    } else {
+                        "syntax-time-budget"
+                    },
+                    work_reason: if document {
+                        "document-work-budget"
+                    } else {
+                        "syntax-work-budget"
+                    },
                 });
                 true
             }
@@ -42,10 +63,10 @@ pub(crate) fn spend(units: usize) -> bool {
         let mut c = c.borrow_mut();
         let Some(b) = c.as_mut() else { return true };
         if b.reason.is_none() {
-            b.reason = if b.started.elapsed() > Duration::from_millis(150) {
-                Some("document-time-budget")
+            b.reason = if b.started.elapsed() > b.time_limit {
+                Some(b.time_reason)
             } else if units > b.remaining {
-                Some("document-work-budget")
+                Some(b.work_reason)
             } else {
                 None
             };

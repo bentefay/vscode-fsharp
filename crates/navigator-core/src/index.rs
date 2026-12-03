@@ -2303,6 +2303,36 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
+    fn document_indexed_overlay_summary_survives_high_process_baseline() {
+        let dir = fixture_dir();
+        let path = dir.join("A.fs").to_string_lossy().into_owned();
+        let mut source = "module A\nlet target input = input\n".to_owned();
+        for n in 0..400 {
+            source.push_str(&format!("let item{n} input = input\n"));
+        }
+        fs::write(&path, &source).unwrap();
+        let _rss = crate::treesitter::TestRss::new(256 * 1024 * 1024, 257 * 1024 * 1024);
+        let mut index = Index::open(&dir.join("cache"), 1, 1024 * 1024).unwrap();
+        for shift in 0..2 {
+            let dirty = format!("{}{source}", "\n".repeat(shift));
+            index.materialize_overlay(&path, &dirty, true).unwrap();
+            let parsed = index
+                .parsed(&path)
+                .expect("acknowledged overlay must have an available summary");
+            let target = parsed
+                .declarations
+                .iter()
+                .find(|d| d.name == "target")
+                .unwrap();
+            assert_eq!(
+                serde_json::json!(parsed.tokens[target.token].range()),
+                serde_json::json!({"start":{"line":shift+1,"character":4},"end":{"line":shift+1,"character":10}})
+            );
+        }
+        drop(index);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn previous_never_saved_buffers_do_not_become_phantom_sources() {
         let dir = fixture_dir();
         let cache = dir.join("cache");
