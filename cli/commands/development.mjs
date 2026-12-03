@@ -125,6 +125,11 @@ export class TestCommand extends Command {
       await exec(executable, ['project::preparation::tests::actual_context_job_revalidates_inside_foreground_budget', '--ignored', '--nocapture']);
       return;
     }
+    if(this.layer==='shared-coverage') {
+      for (const key of ['FSHARP_CONTEXT_MODEL', 'FSHARP_CONTEXT_OUTPUT']) if (!process.env[key]) throw new Error(`${key} is required for the real shared-job coverage regression.`);
+      await exec('python3', ['semantic/tests/shared_coverage.py'], { timeout: 300000 });
+      return;
+    }
     if(this.layer==='project-evaluation') {
       if (!process.env.FSHARP_CONTEXT_OUTPUT) throw new Error('FSHARP_CONTEXT_OUTPUT is required for the explicit disposable producer qualification.');
       await exec('python3', ['scripts/dependency-age.py', '--cached']);

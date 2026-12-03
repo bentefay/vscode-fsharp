@@ -23,6 +23,10 @@ and generated-provider assemblies remain unsupported. All selected external
 assemblies remain live hashed dependencies; provider assemblies are not removed.
 The compact response and native prepared header preserve this coverage contract.
 The CLI requires native validation before publishing scoped settings.
+The shared-import experiment remains complete-only: both its producer and CLI
+reject a partial inventory, including an older helper's misleading exact job
+receipt. It publishes no accepted binary generation or editor settings for that
+case; use ordinary scoped preparation with native validation instead.
 
 `builtins::Environment` exposes `has_unknown_provider_domains()` and
 `unknown_provider_domains()`. `known_type_names`, `known_scope_names` and

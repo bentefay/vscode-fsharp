@@ -83,6 +83,11 @@ module MetadataPreparation =
             save (Path.Combine(stage,"libraries.json")) {|schemaVersion=2;factsVersion=2;metadataCertificateVersion=1;producer=context.producer.DeepClone();completeness="exact";scope="binary-declarations-only";catalogs=shards;inputHashes=catalogInputs|}
             let phase=Stopwatch.StartNew()
             let environment=MetadataEnvironment.exportWithContext (Some context) (Json.node {|referencePaths=references;workspaceAssemblyPaths=owned;outputPath=Path.Combine(stage,"builtins.json")|} |> element)
+            // This experiment's job receipt describes a complete inventory.
+            // Partial provider coverage belongs to ordinary scoped preparation;
+            // never relabel it or publish an exact shared generation around it.
+            if environment["schemaVersion"].GetValue<int>()<>2 || environment["completeness"].GetValue<string>()<>"exact" || not(isNull environment["unknownDomains"]) then
+                failwith "Shared preparation requires a complete inventory; partial provider coverage requires ordinary prepare --native-index"
             addInputs environment
             phases.Add(box {|phase="environment";visitedEntities=environment["visitedEntities"].GetValue<int>();milliseconds=phase.Elapsed.TotalMilliseconds|})
             // Validate all artifacts together after the final traversal. Earlier

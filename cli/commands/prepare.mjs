@@ -170,7 +170,16 @@ async function exportSharedExperiment(helper, model, selected, timeout, metrics,
   const result = await request(helper, 'metadata/prepare-experimental', { referencePaths: existing, workspaceAssemblyPaths: [...owned], assemblyPaths: assemblies, outputDirectory, maxWorkingSetMb: memoryMb, timeoutMilliseconds: timeout }, timeout + 1000, metrics);
   await requireMetadataContract(result);
   if (result.kind !== 'experimental-shared-binary-preparation' || result.completeness !== 'exact' || result.importCount !== 1 || result.sourceProjectChecks !== 0 || result.outputDirectory !== outputDirectory) throw new Error('Shared-context helper did not confirm a complete binary-only generation.');
-  return result;
+  if (result.environmentPath !== path.join(outputDirectory, 'builtins.json') || result.catalogPath !== path.join(outputDirectory, 'libraries.json')) throw new Error('Shared-context helper returned artifacts outside its reserved generation.');
+  // Check the actual artifact, including replies from an older helper which
+  // incorrectly wrapped a partial environment in an exact job receipt.
+  const environment = JSON.parse(await readFile(result.environmentPath, 'utf8'));
+  if (environment.schemaVersion !== 2 || environment.completeness !== 'exact' || environment.unknownDomains !== undefined
+      || environment.typeNameInventory !== 'all-external-type-declarations'
+      || environment.scopeNameInventory !== 'all-external-namespace-and-module-declarations'
+      || environment.termNameInventory !== 'all-external-expression-bindings') throw new Error('Shared preparation requires a complete inventory; partial provider coverage requires ordinary prepare --native-index.');
+  await requireMetadataContract(environment);
+  return { ...result, environment };
 }
 async function prepareNative(kind, input, output, backend, metrics) {
   const executable = backend ? absolute(backend) : path.join(root, 'target/release/fsharp-navigator');
@@ -278,6 +287,7 @@ export class PrepareCommand extends ProjectOptions {
     if (this.sharedContext) {
       const shared = await exportSharedExperiment(helper, model, this.assemblies, timeout, metrics, output, Number(this.sharedMemoryMb));
       catalogFile = shared.catalogPath; environmentFile = shared.environmentPath;
+      environment = shared.environment;
       catalog = { symbolCount: shared.catalogSymbols, shardCount: shared.catalogShards };
     } else {
       catalog = await exportCatalog(helper, model, this.assemblies, timeout, metrics, catalogFile, Number(this.batchSize));
