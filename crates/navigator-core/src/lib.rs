@@ -1317,7 +1317,9 @@ impl Workspace {
                     self.attach_indexing_hint(method, &mut unavailable);
                     Ok(unavailable)
                 } else if answer.as_ref().err().is_some_and(|e| {
-                    e.is::<background::Pending>() || e.is::<context::UnavailableSourceInstance>()
+                    e.is::<background::Pending>()
+                        || e.is::<context::UnavailableSourceInstance>()
+                        || e.is::<index::AnalysisUnavailable>()
                 }) {
                     let reason = if let Some(context) = answer
                         .as_ref()
@@ -1325,6 +1327,12 @@ impl Workspace {
                         .and_then(|e| e.downcast_ref::<context::UnavailableSourceInstance>())
                     {
                         context.to_string()
+                    } else if let Some(analysis) = answer
+                        .as_ref()
+                        .err()
+                        .and_then(|e| e.downcast_ref::<index::AnalysisUnavailable>())
+                    {
+                        analysis.to_string()
                     } else if self.background.phase == "limited" {
                         format!(
                             "Background preparation stopped: {}",
@@ -1640,11 +1648,12 @@ impl Workspace {
                 if let Some(context) = self.source_context(&candidate) {
                     if let Some(overlay) = self.overlays.get(&candidate) {
                         if self.index.needs_summary_in(&candidate, &context)? {
-                            self.index.materialize_overlay_in(
+                            let parsed = self.index.materialize_overlay_in(
                                 &candidate,
                                 &overlay.text,
                                 &context,
                             )?;
+                            index::require_analysis(&candidate, &parsed)?;
                         }
                     }
                     instances.push((candidate, context));

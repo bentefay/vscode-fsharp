@@ -22,6 +22,35 @@ pub struct CandidatePaths {
     pub eligible_seen: usize,
 }
 
+#[derive(Debug)]
+pub(crate) struct AnalysisUnavailable {
+    path: String,
+    reason: String,
+}
+impl std::fmt::Display for AnalysisUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Candidate analysis unavailable: {}: {}",
+            self.path, self.reason
+        )
+    }
+}
+impl std::error::Error for AnalysisUnavailable {}
+
+/// A declined parse cannot establish export absence. Keep it distinct from
+/// stale source, missing overlays, database errors and cancellation.
+pub(crate) fn require_analysis(path: &str, parsed: &ParsedFile) -> Result<()> {
+    if parsed.tokens.is_empty() && !parsed.supported {
+        return Err(AnalysisUnavailable {
+            path: path.into(),
+            reason: parsed.reasons.join("; "),
+        }
+        .into());
+    }
+    Ok(())
+}
+
 // Conservative name postings: inspect literal/comment text too. False positives
 // cost a candidate parse; omitted interpolation/escaped identifiers would be
 // an unsound reference filter. No syntax tree is constructed here.
@@ -965,12 +994,7 @@ impl Index {
                 };
                 self.counters.export_candidate_checks += 1;
                 let parsed = self.parsed_in(&path, context)?;
-                anyhow::ensure!(
-                    !(parsed.tokens.is_empty() && !parsed.supported),
-                    "Candidate analysis unavailable: {}: {}",
-                    path,
-                    parsed.reasons.join("; ")
-                );
+                require_analysis(&path, &parsed)?;
                 for declaration in &parsed.declarations {
                     if declaration.top_level && declaration.name == name {
                         facts.declarations.push((
@@ -1292,12 +1316,7 @@ impl Index {
                 self.validate_disk(&path)?;
                 if self.needs_summary(&path)? {
                     let parsed = self.parsed(&path)?;
-                    anyhow::ensure!(
-                        !(parsed.tokens.is_empty() && !parsed.supported),
-                        "Candidate analysis unavailable: {}: {}",
-                        path,
-                        parsed.reasons.join("; ")
-                    );
+                    require_analysis(&path, &parsed)?;
                 }
             }
             // Publish domain coverage only after every candidate validated.

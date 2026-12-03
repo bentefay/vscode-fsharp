@@ -5435,6 +5435,60 @@ mod tests {
         certify_type_environment(path, ws, names, json!({}));
     }
     #[test]
+    fn document_candidate_budget_rejection_is_incomplete_not_name_absence() {
+        let (path, mut ws) = workspace("module Consumer\nopen First\nlet result = value\n");
+        fs::write(path.join("First.fs"), "module First\nlet value = 1\n").unwrap();
+        let second = path.join("Second.fs");
+        let deep = format!(
+            "module Second\nlet value = {}2{}\n// Consumer.value is only a posting candidate\n",
+            "(".repeat(200),
+            ")".repeat(200)
+        );
+        fs::write(&second, &deep).unwrap();
+        fs::write(path.join("Main.fsproj"), "<Project><ItemGroup><Compile Include=\"First.fs\"/><Compile Include=\"Second.fs\"/><Compile Include=\"Main.fs\"/></ItemGroup></Project>").unwrap();
+        certify_type_names(&path, &mut ws, json!({}));
+        for version in 0..=3 {
+            let text = if version == 2 {
+                "module Second\nlet value = 2\n// Consumer.value is only a posting candidate\n"
+            } else {
+                &deep
+            };
+            if version > 0 {
+                ws.dispatch(
+                    "document/change",
+                    &json!({"path":second,"version":version,"text":text}),
+                )
+                .unwrap();
+            }
+            let answer = ws
+                .dispatch(
+                    "navigation/definition",
+                    &json!({"path":path.join("Main.fs"),"line":2,"character":13}),
+                )
+                .expect("a declined candidate parse must be labelled incomplete");
+            if version == 2 {
+                assert_eq!(answer["completeness"], "exact", "{answer}");
+                assert_eq!(
+                    answer["locations"],
+                    json!([{"uri":project::uri(path.join("First.fs").to_str().unwrap()),"range":{"start":{"line":1,"character":4},"end":{"line":1,"character":9}}}])
+                );
+            } else {
+                assert_ne!(
+                    answer["completeness"], "exact",
+                    "A declined candidate parse cannot certify export absence: {answer}"
+                );
+                assert!(
+                    answer["reason"]
+                        .as_str()
+                        .is_some_and(|r| r.contains("depth")),
+                    "{answer}"
+                );
+            }
+        }
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
     fn document_linked_nominal_owner_requires_a_selected_project_instance() {
         for owners in [vec!["A"], vec!["B"], vec!["A", "B"]] {
             let (path, mut ws) =
