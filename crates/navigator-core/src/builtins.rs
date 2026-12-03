@@ -40,6 +40,35 @@ pub(crate) struct LoadMetrics {
     pub commit_micros: u64,
     pub total_micros: u64,
 }
+/// Detached freshness evidence for explicit bundle validation. Retains no
+/// SQLite connection or name inventory when a loaded context is evicted.
+pub(crate) struct EnvironmentWitness {
+    inputs: Vec<Input>,
+    prepared: Option<crate::prepared::PreparedWitness>,
+}
+impl EnvironmentWitness {
+    pub(crate) fn valid(&self) -> Result<bool> {
+        if let Some(prepared) = &self.prepared {
+            if !prepared.valid()? {
+                return Ok(false);
+            }
+        }
+        inputs_valid(&self.inputs)
+    }
+}
+fn inputs_valid(inputs: &[Input]) -> Result<bool> {
+    for input in inputs {
+        crate::cancellation::check()?;
+        if stamp(&input.path).as_ref() != Some(&input.stamp) {
+            return Ok(false);
+        }
+        #[cfg(not(unix))]
+        if digest(&input.path)? != input.hash {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
 pub(crate) struct Environment {
     pub import_context: Option<ImportContext>,
     data: Value,
@@ -382,17 +411,13 @@ impl Environment {
                 return Ok(false);
             }
         }
-        for input in &self.inputs {
-            crate::cancellation::check()?;
-            if stamp(&input.path).as_ref() != Some(&input.stamp) {
-                return Ok(false);
-            }
-            #[cfg(not(unix))]
-            if digest(&input.path)? != input.hash {
-                return Ok(false);
-            }
+        inputs_valid(&self.inputs)
+    }
+    pub(crate) fn witness(&self) -> EnvironmentWitness {
+        EnvironmentWitness {
+            inputs: self.inputs.clone(),
+            prepared: self.prepared.as_ref().map(|p| p.witness()),
         }
-        Ok(true)
     }
     pub fn unique_type(&self, name: &str, arity: usize) -> Option<Value> {
         if !self.names_complete {

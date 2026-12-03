@@ -81,6 +81,7 @@ pub(crate) struct ProofState {
     pub exhausted: bool,
     pub metadata_used: bool,
     pub builtins_used: bool,
+    pub import_contexts: std::collections::HashSet<String>,
     pub lookup_blocker: Option<String>,
     pub trace_references: bool,
     pub reference_notes: std::collections::HashMap<(String, usize), String>,
@@ -101,6 +102,7 @@ impl Default for ProofState {
             exhausted: false,
             metadata_used: false,
             builtins_used: false,
+            import_contexts: Default::default(),
             lookup_blocker: None,
             trace_references: false,
             reference_notes: Default::default(),
@@ -312,10 +314,9 @@ impl Workspace {
         if identity.is_none() {
             let simple = suffixed.rsplit('.').next().unwrap_or(&suffixed);
             let absent = !self.source_name_shadow(path, parsed, attribute.token, simple, false)?
-                && self.ensure_builtins()?
+                && self.ensure_builtins(path)?
                 && self
-                    .builtin_environment
-                    .as_ref()
+                    .import_environment(path)
                     .unwrap()
                     .type_names(&self.index.db, simple)?
                     .is_some_and(|entries| entries.is_empty());
@@ -654,15 +655,12 @@ impl Workspace {
         if !matches!(name, "int" | "string") {
             return Ok(None);
         }
-        if self.source_name_shadow(path, parsed, token, name, false)? || !self.ensure_builtins()? {
+        if self.source_name_shadow(path, parsed, token, name, false)?
+            || !self.ensure_builtins(path)?
+        {
             return Ok(None);
         }
-        let Some(ty) = self
-            .builtin_environment
-            .as_ref()
-            .unwrap()
-            .unique_type(name, 0)
-        else {
+        let Some(ty) = self.import_environment(path).unwrap().unique_type(name, 0) else {
             return Ok(None);
         };
         let identity = ty["canonicalType"]["identity"]["fullName"]
@@ -1093,7 +1091,10 @@ impl Workspace {
                 selected = Some(owner);
                 break;
             }
-            if !matches!(self.external_type_candidates(&choice, 0)?, Lookup::Absent) {
+            if !matches!(
+                self.external_type_candidates(path, &choice, 0)?,
+                Lookup::Absent
+            ) {
                 return Ok(None);
             }
         }
@@ -1197,8 +1198,7 @@ impl Workspace {
             return Ok(None);
         };
         let environment = self
-            .builtin_environment
-            .as_ref()
+            .import_environment(path)
             .expect("validated primitive environment");
         let builtin = environment
             .unique_type(name, 0)
@@ -1404,22 +1404,21 @@ impl Workspace {
 
     fn external_type_candidates(
         &mut self,
+        path: &str,
         name: &str,
         arity: usize,
     ) -> Result<Lookup<Vec<serde_json::Value>>> {
-        if !self.ensure_builtins()? {
+        if !self.ensure_builtins(path)? {
             return Ok(Lookup::Unknown);
         }
         let simple = name.rsplit('.').next().unwrap_or(name);
         let Some(entries) = self
-            .builtin_environment
-            .as_ref()
+            .import_environment(path)
             .unwrap()
             .type_names(&self.index.db, simple)?
         else {
             if self
-                .builtin_environment
-                .as_ref()
+                .import_environment(path)
                 .unwrap()
                 .has_unknown_provider_domains()
                 && self.type_proofs.lookup_blocker.is_none()
@@ -1520,7 +1519,7 @@ impl Workspace {
         // A source namespace/module contribution does not close the same
         // namespace's external members. Only the current complete inventory
         // can prove that an earlier declaration is not shadowed here.
-        Ok(match self.external_type_candidates(name, arity)? {
+        Ok(match self.external_type_candidates(path, name, arity)? {
             Lookup::Absent => Lookup::Absent,
             _ => Lookup::Unknown,
         })
@@ -1714,7 +1713,7 @@ impl Workspace {
         let blocker = if parsed.tokens[token].text != "nameof" || parsed.qualifier(token).is_some()
         {
             Some("intrinsic-nameof-shape")
-        } else if !self.ensure_builtins()? {
+        } else if !self.ensure_builtins(path)? {
             Some("intrinsic-nameof-environment")
         } else if self.source_name_shadow(path, parsed, token, "nameof", false)? {
             Some("intrinsic-nameof-source-type")
@@ -1775,7 +1774,7 @@ impl Workspace {
                 return Ok(false);
             }
         }
-        let env = self.builtin_environment.as_ref().unwrap();
+        let env = self.import_environment(path).unwrap();
         let Some(core) = env.unique_type("string", 0).map(|t| t["identity"].clone()) else {
             return Ok(false);
         };
@@ -2792,7 +2791,7 @@ impl Workspace {
                 return Ok(Lookup::Unknown);
             }
         }
-        let entries = match self.external_type_candidates(name, args.len())? {
+        let entries = match self.external_type_candidates(path, name, args.len())? {
             Lookup::Resolved(entries) => entries,
             Lookup::Absent => return Ok(Lookup::Absent),
             Lookup::Unknown => return Ok(Lookup::Unknown),
@@ -2840,6 +2839,7 @@ impl Workspace {
     // Certify absence only in the applicable complete import environments.
     fn external_scope_is_open(
         &mut self,
+        path: &str,
         scope: &str,
         active: &std::collections::HashSet<String>,
         depth: usize,
@@ -2855,8 +2855,7 @@ impl Workspace {
         }
         let simple = scope.rsplit('.').next().unwrap_or(scope);
         let Some(rows) = self
-            .builtin_environment
-            .as_ref()
+            .import_environment(path)
             .unwrap()
             .scope_names(&self.index.db, simple)?
         else {
@@ -2873,7 +2872,7 @@ impl Workspace {
                 if parent == scope {
                     return Ok(None);
                 }
-                match self.external_scope_is_open(parent, active, depth + 1)? {
+                match self.external_scope_is_open(path, parent, active, depth + 1)? {
                     Some(true) => return Ok(Some(true)),
                     None => return Ok(None),
                     _ => {}
@@ -2945,7 +2944,7 @@ impl Workspace {
         depth: usize,
         allowed: Option<AllowedTerm<'_>>,
     ) -> Result<bool> {
-        if !self.proof_step(depth) || !self.ensure_builtins()? {
+        if !self.proof_step(depth) || !self.ensure_builtins(path)? {
             return Ok(false);
         }
         let Some(mut name) = nominal_name(text) else {
@@ -3000,12 +2999,7 @@ impl Workspace {
             {
                 return Ok(false);
             }
-            let Some(opens) = self
-                .builtin_environment
-                .as_ref()
-                .unwrap()
-                .assembly_auto_opens()
-            else {
+            let Some(opens) = self.import_environment(path).unwrap().assembly_auto_opens() else {
                 return Ok(false);
             };
             for open in opens {
@@ -3027,8 +3021,7 @@ impl Workspace {
                 .iter()
                 .any(|p| visible.contains(p))
                 || self
-                    .builtin_environment
-                    .as_ref()
+                    .import_environment(path)
                     .unwrap()
                     .type_names(&self.index.db, root)?
                     .is_none_or(|types| !types.is_empty())
@@ -3047,16 +3040,14 @@ impl Workspace {
             }
             prefix.push_str(part);
             let Some(terms) = self
-                .builtin_environment
-                .as_ref()
+                .import_environment(path)
                 .unwrap()
                 .term_names(&self.index.db, part)?
             else {
                 return Ok(false);
             };
             let Some(scopes) = self
-                .builtin_environment
-                .as_ref()
+                .import_environment(path)
                 .unwrap()
                 .scope_names(&self.index.db, part)?
             else {
@@ -3079,7 +3070,7 @@ impl Workspace {
                     let visible = if candidates.contains(full) {
                         Some(true)
                     } else if position == 0 && !global {
-                        self.external_scope_is_open(declaring, &active, depth + 1)?
+                        self.external_scope_is_open(path, declaring, &active, depth + 1)?
                     } else {
                         Some(false)
                     };
@@ -3104,7 +3095,8 @@ impl Workspace {
                     };
                     // Enum/static literal fields are visible only through their
                     // actual declaring type/open type, not its namespace.
-                    if self.external_scope_is_open(scope, &active, depth + 1)? != Some(false) {
+                    if self.external_scope_is_open(path, scope, &active, depth + 1)? != Some(false)
+                    {
                         return Ok(false);
                     }
                 }
@@ -3131,7 +3123,8 @@ impl Workspace {
                     let Some(parent) = row["enclosingScope"].as_str() else {
                         return Ok(false);
                     };
-                    if self.external_scope_is_open(parent, &active, depth + 1)? != Some(false) {
+                    if self.external_scope_is_open(path, parent, &active, depth + 1)? != Some(false)
+                    {
                         return Ok(false);
                     }
                 }
@@ -3327,11 +3320,11 @@ impl Workspace {
             || !parsed.qualifier_roots.contains(&head)
             || !parsed.binding_supported(head)
             || !self.context_exact(path)
-            || !self.ensure_builtins()?
+            || !self.ensure_builtins(path)?
         {
             return Ok(None);
         }
-        let env = self.builtin_environment.as_ref().unwrap();
+        let env = self.import_environment(path).unwrap();
         let db = &self.index.db;
         let Some(scopes) = env.scope_names(db, root)? else {
             return Ok(None);
@@ -4026,13 +4019,18 @@ impl Workspace {
         let annotation = loaded.as_ref().unwrap_or(parsed);
         if self.source_name_shadow(&owner_path, annotation, at, &container, false)?
             || self.source_name_shadow(path, parsed, fact.constructor, case, true)?
-            || !self.ensure_builtins()?
+            || !self.ensure_builtins(&owner_path)?
+            || !self.ensure_builtins(path)?
         {
             return Ok(None);
         }
-        let env = self.builtin_environment.as_ref().unwrap();
-        let (Some(ty), Some(pattern)) = (env.unique_type(&container, 1), env.unique_pattern(case))
-        else {
+        let env = self.import_environment(path).unwrap();
+        let (Some(ty), Some(pattern)) = (
+            self.import_environment(&owner_path)
+                .unwrap()
+                .unique_type(&container, 1),
+            env.unique_pattern(case),
+        ) else {
             return Ok(None);
         };
         if pattern["payloadCount"] != 1
@@ -4539,22 +4537,17 @@ impl Workspace {
         arity: usize,
         depth: usize,
     ) -> Result<bool> {
-        if name.contains('.') || !self.proof_step(depth) || !self.ensure_builtins()? {
+        if name.contains('.') || !self.proof_step(depth) || !self.ensure_builtins(path)? {
             return Ok(false);
         }
         let Some(entries) = self
-            .builtin_environment
-            .as_ref()
+            .import_environment(path)
             .unwrap()
             .type_names(&self.index.db, name)?
         else {
             return Ok(false);
         };
-        let Some(assembly_opens) = self
-            .builtin_environment
-            .as_ref()
-            .unwrap()
-            .assembly_auto_opens()
+        let Some(assembly_opens) = self.import_environment(path).unwrap().assembly_auto_opens()
         else {
             return Ok(false);
         };
@@ -4598,8 +4591,7 @@ impl Workspace {
             let choices = Self::module_choices(parsed, import_token, &open.name, false);
             let simple = open.name.rsplit('.').next().unwrap_or(&open.name);
             let Some(rows) = self
-                .builtin_environment
-                .as_ref()
+                .import_environment(path)
                 .unwrap()
                 .scope_names(&self.index.db, simple)?
             else {
@@ -4631,9 +4623,9 @@ impl Workspace {
                 return Ok(false);
             };
             let scope = full.rsplit_once('.').map(|p| p.0).unwrap_or("");
-            if self.external_scope_is_open(scope, &implicit, depth + 1)? != Some(false)
+            if self.external_scope_is_open(path, scope, &implicit, depth + 1)? != Some(false)
                 || (!active.contains(scope)
-                    && self.external_scope_is_open(scope, &active, depth + 1)? != Some(false))
+                    && self.external_scope_is_open(path, scope, &active, depth + 1)? != Some(false))
             {
                 return Ok(false);
             }
@@ -4939,11 +4931,11 @@ impl Workspace {
             || visible
                 .iter()
                 .any(|p| project::signature(p) || self.ambiguous_instance(p))
-            || !self.ensure_builtins()?
+            || !self.ensure_builtins(path)?
         {
             return Ok(None);
         }
-        let env = self.builtin_environment.as_ref().unwrap();
+        let env = self.import_environment(path).unwrap();
         let db = &self.index.db;
         if !env.term_names(db, name)?.is_some_and(|v| v.is_empty())
             || !env.scope_names(db, name)?.is_some_and(|v| v.is_empty())
@@ -5055,7 +5047,7 @@ impl Workspace {
         {
             return Ok(None);
         }
-        let env = self.builtin_environment.as_ref().unwrap();
+        let env = self.import_environment(path).unwrap();
         if !env
             .scope_names(&self.index.db, root)?
             .is_some_and(|v| v.is_empty())
@@ -5287,10 +5279,12 @@ impl Workspace {
         if !found.is_empty() {
             return Ok(TypeLookup::Unknown);
         }
-        Ok(match self.external_type_candidates(name, args.len())? {
-            Lookup::Absent => TypeLookup::Absent,
-            _ => TypeLookup::Unknown,
-        })
+        Ok(
+            match self.external_type_candidates(path, name, args.len())? {
+                Lookup::Absent => TypeLookup::Absent,
+                _ => TypeLookup::Unknown,
+            },
+        )
     }
 
     fn instantiate_type(
@@ -5518,6 +5512,352 @@ mod tests {
         drop(ws);
         fs::remove_dir_all(path).unwrap();
     }
+    #[test]
+    fn document_metadata_project_edges_explicit_evaluation_replaces_source_contexts() {
+        use sha2::{Digest, Sha256};
+        let consumer = "module Main\nlet read (value:global.Library.Tag) = value\n";
+        let declaration = "module Library\n#if DEBUG\ntype Tag = Debug of int\n#else\ntype Tag = Release of int\n#endif\n";
+        let (path, mut ws) = workspace(consumer);
+        fs::write(path.join("Library.fs"), declaration).unwrap();
+        fs::write(path.join("Main.fsproj"), "<Project><ItemGroup><Compile Include=\"Library.fs\"/><Compile Include=\"Main.fs\"/></ItemGroup></Project>").unwrap();
+        ws.ensure_model().unwrap();
+        let mut models = json!({});
+        for configuration in ["Debug", "Release"] {
+            let mut model = serde_json::to_value(&ws.model).unwrap();
+            model["completeness"] = json!("exact");
+            model["assemblyOwnershipVersion"] = json!(1);
+            model["inputHashes"] = json!([{"path":path.join("Main.fsproj"),"sha256":format!("{:x}",Sha256::digest(fs::read(path.join("Main.fsproj")).unwrap()))}]);
+            let project = &mut model["projects"][0];
+            project["configuration"] = json!(configuration);
+            project["compilerArgs"] = json!([format!("--define:{}", configuration.to_uppercase())]);
+            project["evaluation"] = json!("design-time-fsc-arguments");
+            project["membershipReusable"] = json!(true);
+            project["environmentCertificate"] = crate::project::environment::empty_certificate();
+            project["sourceMembership"] = json!([]);
+            models[configuration] = model;
+        }
+        models["Broken"] = models["Release"].clone();
+        models["Broken"]["inputHashes"][0]["sha256"] = json!("0".repeat(64));
+        let manifest = path.join("evaluations.json");
+        fs::write(&manifest, models.to_string()).unwrap();
+        let helper = path.join("explicit-evaluator.py");
+        fs::write(&helper, "import json,sys\nr=json.loads(sys.stdin.readline())\nm=json.load(open(sys.argv[1]))[r['params']['configuration']]\nprint(json.dumps({'id':r['id'],'result':m}),flush=True)\n").unwrap();
+        ws.helper_path = Some("python3".into());
+        ws.helper_args = vec![
+            helper.to_string_lossy().into_owned(),
+            manifest.to_string_lossy().into_owned(),
+        ];
+        let column = consumer.lines().nth(1).unwrap().find("Tag").unwrap();
+        let check = |ws: &mut Workspace, line: usize| {
+            let starts = ws.index.counters.helper_starts;
+            let answer = query(ws, &path, "navigation/definition", 1, column);
+            assert_eq!(answer["completeness"], "exact", "{answer}");
+            assert_eq!(
+                answer["locations"],
+                json!([{"uri":project::uri(path.join("Library.fs").to_str().unwrap()),"range":{"start":{"line":line,"character":5},"end":{"line":line,"character":8}}}]),
+                "{answer}"
+            );
+            assert_eq!(
+                ws.index.counters.helper_starts, starts,
+                "Navigation cannot implicitly evaluate projects"
+            );
+        };
+        for (configuration, line) in [("Debug", 2), ("Release", 4), ("Debug", 2), ("Debug", 2)] {
+            ws.dispatch(
+                "workspace/evaluate",
+                &json!({"configuration":configuration}),
+            )
+            .unwrap();
+            check(&mut ws, line);
+        }
+        ws.dispatch("document/change", &json!({"path":path.join("Library.fs"),"version":1,"text":format!("// acknowledged overlay\n{declaration}")})).unwrap();
+        for (configuration, line) in [("Release", 5), ("Debug", 3)] {
+            ws.dispatch(
+                "workspace/evaluate",
+                &json!({"configuration":configuration}),
+            )
+            .unwrap();
+            check(&mut ws, line);
+        }
+        assert!(ws
+            .dispatch("workspace/evaluate", &json!({"configuration":"Broken"}))
+            .is_err());
+        check(&mut ws, 3);
+        let cancelled = crate::cancellation::CancellationToken::new();
+        cancelled.cancel();
+        ws.set_cancellation(cancelled);
+        assert!(ws
+            .dispatch("workspace/evaluate", &json!({"configuration":"Release"}))
+            .is_err());
+        ws.set_cancellation(crate::cancellation::CancellationToken::new());
+        check(&mut ws, 3);
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn foreign_project_metadata_legacy_union_cannot_certify_distinct_import_vectors() {
+        use sha2::{Digest, Sha256};
+        let (path, mut ws) = workspace("module Main\nlet value = 1\n");
+        fs::write(
+            path.join("Other.fsproj"),
+            "<Project><ItemGroup><Compile Include=\"Main.fs\"/></ItemGroup></Project>",
+        )
+        .unwrap();
+        certify_type_names(&path, &mut ws, json!({}));
+        assert_eq!(ws.model.projects.len(), 2);
+        let extra = path.join("Other.dll");
+        fs::write(&extra, b"distinct selected compiler image").unwrap();
+        ws.model.projects[1]
+            .reference_bindings
+            .push(json!({"path":extra,"identity":"Other","isWorkspace":false}));
+        let inventory = ws.builtin_path.clone().unwrap();
+        let mut env: Value = serde_json::from_slice(&fs::read(&inventory).unwrap()).unwrap();
+        env["referenceBindings"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"path":extra,"identity":"Other","isWorkspace":false}));
+        env["inputHashes"].as_array_mut().unwrap().push(json!({"path":extra,"sha256":format!("{:x}",Sha256::digest(fs::read(&extra).unwrap()))}));
+        fs::write(inventory, env.to_string()).unwrap();
+        assert!(
+            !ws.ensure_builtins(path.join("Main.fs").to_str().unwrap())
+                .unwrap(),
+            "A legacy union has no per-project applicability for distinct import vectors"
+        );
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn foreign_project_metadata_project_context_index_keeps_linked_imports_distinct() {
+        use sha2::{Digest, Sha256};
+        let source = "module Consumer\nopen First\nopen Foreign\nlet readTag (value:Tag) = value\nlet readOther (value:Other) = value\n";
+        let (path, mut ws) = workspace(source);
+        fs::write(path.join("Source.fs"), "module First\n#if FIRST\ntype Tag = { Value:int }\ntype Other = { Value:int }\n#else\ntype Tag = { Value:int }\ntype Other = { Value:int }\n#endif\n").unwrap();
+        for name in ["Main", "Other"] {
+            fs::write(path.join(format!("{name}.fsproj")), "<Project><ItemGroup><Compile Include=\"Source.fs\"/><Compile Include=\"Main.fs\"/></ItemGroup></Project>").unwrap();
+        }
+        ws.ensure_model().unwrap();
+        let mut model = serde_json::to_value(&ws.model).unwrap();
+        model["completeness"] = json!("exact");
+        model["assemblyOwnershipVersion"] = json!(1);
+        model["inputHashes"] = json!(ws.model.projects.iter().map(|p| json!({"path":p.path,"sha256":format!("{:x}",Sha256::digest(fs::read(&p.path).unwrap()))})).collect::<Vec<_>>());
+        let mut contexts = Vec::new();
+        for project in model["projects"].as_array_mut().unwrap() {
+            let first = project["path"].as_str().unwrap().ends_with("/Main.fsproj");
+            let label = if first { "A" } else { "B" };
+            let image = path.join(format!("{label}.dll"));
+            fs::write(
+                &image,
+                format!("same identity, distinct selected {label} exports"),
+            )
+            .unwrap();
+            let output = path.join(format!("{label}-source.dll"));
+            project["sourceAssemblyPaths"] = json!([output]);
+            project["workspaceAssemblyReferences"] = json!([output]);
+            project["assemblyReferences"] = json!([image]);
+            project["referenceBindings"] =
+                json!([{"path":image,"identity":"Certificate","isWorkspace":false,"exists":true}]);
+            project["compilerArgs"] = json!([
+                format!("-r:{}", image.display()),
+                if first {
+                    "--define:FIRST".to_owned()
+                } else {
+                    "--target:library".to_owned()
+                }
+            ]);
+            project["evaluation"] = json!("design-time-fsc-arguments");
+            project["membershipReusable"] = json!(true);
+            project["environmentCertificate"] = crate::project::environment::empty_certificate();
+            project["sourceMembership"] = json!([]);
+            let exported = if first { "Other" } else { "Tag" };
+            let child = path.join(format!("{label}.json"));
+            let mut data = crate::certified_metadata_fixture(
+                json!({"factsVersion":2,"kind":"builtin-environment","completeness":"exact","typeNameInventory":"all-external-type-declarations","scopeNameInventory":"all-external-namespace-and-module-declarations","termNameInventory":"all-external-expression-bindings","certificateScope":"selected-reference-declaration-inventory","inputHashes":[{"path":image,"sha256":format!("{:x}",Sha256::digest(fs::read(&image).unwrap()))}],"referenceBindings":[{"path":image,"identity":"Certificate","isWorkspace":false}],"workspaceAssemblies":[output],"types":{},"patterns":{},"typeNames":{},"scopeNames":{"Foreign":[{"kind":"namespace","sourceFullName":"Foreign"}]},"termNames":{},"assemblyAutoOpens":[]}),
+            );
+            data["schemaVersion"] = json!(4);
+            data["importContextVersion"] = json!(1);
+            data["importContext"] = json!({"requestedReferencePaths":[image],"sourceExcludedAssemblyPaths":[output],"requestedNames":["Some","None","ValueSome","ValueNone","option","voption","int","string"]});
+            data["typeNames"][exported] = json!([{"sourceFullName":format!("Foreign.{exported}"),"genericArity":0,"identity":{"fullName":format!("Foreign.{exported}"),"assemblyPath":image,"assemblyName":"Certificate"},"isNominal":true}]);
+            fs::write(&child, data.to_string()).unwrap();
+            let prepared = path.join(format!("{label}.fnmeta"));
+            crate::prepared::prepare_file(
+                child.to_str().unwrap(),
+                prepared.to_str().unwrap(),
+                crate::prepared::Kind::Environment,
+            )
+            .unwrap();
+            contexts.push(json!({"projectPath":project["path"],"targetFramework":project["targetFramework"],"configuration":project["configuration"],"environmentPath":format!("{label}.fnmeta"),"environmentSha256":format!("{:x}",Sha256::digest(fs::read(&prepared).unwrap()))}));
+        }
+        let model_path = path.join("projects.json");
+        fs::write(&model_path, model.to_string()).unwrap();
+        let adopted = project::Model::from_evaluated_file(
+            path.to_str().unwrap(),
+            model_path.to_str().unwrap(),
+        )
+        .unwrap();
+        ws.evaluated_model_path = Some(model_path.to_string_lossy().into_owned());
+        ws.install_model(adopted).unwrap();
+        let index_path = path.join("project-environments.json");
+        fs::write(&index_path, json!({"schemaVersion":1,"kind":"project-import-environments","contextVersion":1,"evaluatedModel":{"path":model_path,"sha256":format!("{:x}",Sha256::digest(fs::read(&model_path).unwrap()))},"contexts":contexts}).to_string()).unwrap();
+        ws.builtin_path = Some(index_path.to_string_lossy().into_owned());
+        ws.refresh_context().unwrap();
+        ws.refresh_snapshot().unwrap();
+        for (project_name, line, column, expected_line, end) in [
+            ("Main", 3, 19, 2, 8),
+            ("Other", 4, 21, 6, 10),
+            ("Main", 3, 19, 2, 8),
+        ] {
+            let answer = ws.dispatch("navigation/definition", &json!({"path":path.join("Main.fs"),"projectPath":path.join(format!("{project_name}.fsproj")),"line":line,"character":column})).unwrap();
+            assert_eq!(answer["completeness"], "exact", "{project_name}: {answer}");
+            assert_eq!(
+                answer["locations"],
+                json!([{"uri":project::uri(path.join("Source.fs").to_str().unwrap()),"range":{"start":{"line":expected_line,"character":5},"end":{"line":expected_line,"character":end}}}])
+            );
+            let (other_line, other_column) = if project_name == "Main" {
+                (4, 21)
+            } else {
+                (3, 19)
+            };
+            let foreign = ws.dispatch("navigation/definition", &json!({"path":path.join("Main.fs"),"projectPath":path.join(format!("{project_name}.fsproj")),"line":other_line,"character":other_column})).unwrap();
+            assert_ne!(
+                foreign["completeness"], "exact",
+                "The later Foreign type has no authored source target in this fixture: {foreign}"
+            );
+        }
+        assert_eq!(
+            crate::project_environments::validate_file(index_path.to_str().unwrap()).unwrap(),
+            json!({"validated":true,"contexts":2})
+        );
+        let settings = json!({"root":path,"evaluatedModelPath":model_path,"builtinEnvironmentPath":index_path});
+        let request = json!({"path":path.join("Main.fs"),"projectPath":path.join("Main.fsproj"),"line":3,"character":19});
+        let check = |ws: &mut Workspace, expected_line| {
+            let answer = ws.dispatch("navigation/definition", &request).unwrap();
+            assert_eq!(answer["completeness"], "exact", "{answer}");
+            assert_eq!(
+                answer["locations"],
+                json!([{"uri":project::uri(path.join("Source.fs").to_str().unwrap()),"range":{"start":{"line":expected_line,"character":5},"end":{"line":expected_line,"character":8}}}])
+            );
+        };
+        // Acknowledged linked source keeps its selected project in dirty and
+        // restored states; a restarted workspace establishes its own proof.
+        let original_source = fs::read_to_string(path.join("Source.fs")).unwrap();
+        ws.dispatch("document/change", &json!({"path":path.join("Source.fs"),"version":1,"text":format!("// unsaved\n{original_source}")})).unwrap();
+        check(&mut ws, 3);
+        ws.dispatch("document/close", &json!({"path":path.join("Source.fs")}))
+            .unwrap();
+        check(&mut ws, 2);
+        drop(ws);
+        let mut ws = Workspace::open(&settings).unwrap();
+        let fresh = ws.dispatch("navigation/definition", &request).unwrap();
+        assert_ne!(
+            fresh["completeness"], "exact",
+            "Unadopted contexts must remain labelled incomplete"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while ws.background.phase != "ready" && std::time::Instant::now() < deadline {
+            ws.background_step(crate::cancellation::CancellationToken::new())
+                .unwrap();
+            std::thread::yield_now();
+        }
+        assert_eq!(ws.background.phase, "ready");
+        check(&mut ws, 2);
+        // A cached proof cannot survive replacement of the consulted child.
+        let child = path.join("A.fnmeta");
+        let original_child = fs::read(&child).unwrap();
+        fs::write(&child, b"{}").unwrap();
+        let stale = ws.dispatch("navigation/definition", &request);
+        assert!(stale.is_err() || stale.unwrap()["completeness"] != "exact");
+        drop(ws);
+        fs::write(&child, &original_child).unwrap();
+        let mut ws = Workspace::open(&settings).unwrap();
+        let fresh = ws.dispatch("navigation/definition", &request).unwrap();
+        assert_ne!(
+            fresh["completeness"], "exact",
+            "Unadopted contexts must remain labelled incomplete"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while ws.background.phase != "ready" && std::time::Instant::now() < deadline {
+            ws.background_step(crate::cancellation::CancellationToken::new())
+                .unwrap();
+            std::thread::yield_now();
+        }
+        assert_eq!(ws.background.phase, "ready");
+        check(&mut ws, 2);
+        // Deleting the selected reference image withdraws both cached and
+        // freshly loaded applicability; no sibling project can stand in for it.
+        let image = path.join("A.dll");
+        let original_image = fs::read(&image).unwrap();
+        fs::remove_file(&image).unwrap();
+        let stale = ws.dispatch("navigation/definition", &request);
+        assert!(stale.is_err() || stale.unwrap()["completeness"] != "exact");
+        drop(ws);
+        assert!(crate::project_environments::validate_file(index_path.to_str().unwrap()).is_err());
+        fs::write(&image, original_image).unwrap();
+        let original_index = fs::read(&index_path).unwrap();
+        let valid_index: Value = serde_json::from_slice(&original_index).unwrap();
+        for fault in [
+            "missing",
+            "duplicate",
+            "unknown",
+            "variant",
+            "model",
+            "swapped",
+            "traversal",
+        ] {
+            let mut invalid = valid_index.clone();
+            match fault {
+                "missing" => {
+                    invalid["contexts"].as_array_mut().unwrap().pop();
+                }
+                "duplicate" => invalid["contexts"][1] = invalid["contexts"][0].clone(),
+                "unknown" => {
+                    invalid["contexts"][0]["projectPath"] = json!(path.join("Unknown.fsproj"))
+                }
+                "variant" => invalid["contexts"][0]["configuration"] = json!("Unselected"),
+                "model" => invalid["evaluatedModel"]["sha256"] = json!("0".repeat(64)),
+                "swapped" => {
+                    invalid["contexts"][0]["environmentPath"] =
+                        valid_index["contexts"][1]["environmentPath"].clone();
+                    invalid["contexts"][0]["environmentSha256"] =
+                        valid_index["contexts"][1]["environmentSha256"].clone();
+                }
+                "traversal" => invalid["contexts"][0]["environmentPath"] = json!("../A.fnmeta"),
+                _ => unreachable!(),
+            }
+            fs::write(&index_path, invalid.to_string()).unwrap();
+            assert!(
+                crate::project_environments::validate_file(index_path.to_str().unwrap()).is_err(),
+                "{fault} must not receive a preparation receipt"
+            );
+        }
+        // Context row order is irrelevant; there is no first-context fallback.
+        let mut reversed = valid_index;
+        reversed["contexts"].as_array_mut().unwrap().reverse();
+        fs::write(&index_path, reversed.to_string()).unwrap();
+        assert_eq!(
+            crate::project_environments::validate_file(index_path.to_str().unwrap()).unwrap()
+                ["contexts"],
+            2
+        );
+        let mut ws = Workspace::open(&settings).unwrap();
+        let fresh = ws.dispatch("navigation/definition", &request).unwrap();
+        assert_ne!(
+            fresh["completeness"], "exact",
+            "Unadopted contexts must remain labelled incomplete"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while ws.background.phase != "ready" && std::time::Instant::now() < deadline {
+            ws.background_step(crate::cancellation::CancellationToken::new())
+                .unwrap();
+            std::thread::yield_now();
+        }
+        assert_eq!(ws.background.phase, "ready");
+        check(&mut ws, 2);
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+    }
+
     #[test]
     fn foreign_project_metadata_model_origin_is_loading_evidence_and_cache_identity() {
         let (path, mut ws) = workspace("module Main\nlet value = 1\n");

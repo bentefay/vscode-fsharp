@@ -102,3 +102,41 @@ lookup. A new request retries independently, because parser time or allocation
 pressure may differ. `cli/bin/run test analysis-refusal` preserves the original
 duplicate-read failure and verifies edit recovery, instance separation and
 restart without lifting the read/parse budgets.
+
+Project-specific import inventories use an explicit `project-import-environments`
+index bound to the adopted evaluated model's path and SHA-256. Each project and
+selected framework/configuration has exactly one contained native `.fnmeta`
+child with its own digest. The child's ordered effective compiler references and
+source exclusions must match that project; identities and live external images
+remain independently checked. A linked source uses its selected compilation's
+imports, including when an annotation is read from another source owner. A
+legacy combined inventory is refused when projects select different external
+bindings. Neither path closes unknown provider domains or public references.
+
+At most eight prepared children stay loaded, and a context used by an in-flight
+proof cannot be evicted to admit a ninth. Cached answers record every consulted
+project context and replay their applicability before reuse. Explicit
+`metadata validate-environments` validates up to256 contexts for preparation;
+it retains detached freshness witnesses for evicted children, rechecks the
+model, and publishes only a validation receipt. This receipt is not a runtime
+navigation certificate. Scoped rendered catalogs are not yet certified and
+remain unavailable. These bounds describe retained state, not a native RSS cap.
+
+Explicit project evaluation now uses the same staged adoption path as raw and
+prepared models. Watcher setup and validation precede model publication;
+adoption clears project source contexts, linked-instance contexts, namespace
+and type proofs, import selection and durable answers together. A failed
+validation or prepublication cancellation preserves the previous model.
+Acknowledged dirty buffers and independent document-only proofs retain their
+own version/hash guards. The authored Debug/Release regression first returned
+the Debug declaration after switching to Release; it now checks both directions,
+repeated evaluation, shifted unsaved declarations, failed validation and
+cancellation without an implicit helper launch during navigation.
+
+The scoped linked-source fixture checks distinct A/B/A import selections,
+dirty/close/restart targets, cached-child replacement, missing selected images,
+model/variant mismatches, duplicate/missing contexts, swapped child bindings,
+path traversal and order independence. Initial unadopted results and rejection
+controls remain incomplete results, not successful navigation observations.
+Actual source adoption, the full construct/reference matrix and packaged editor
+behavior require separate validation under the exact preparation environment.

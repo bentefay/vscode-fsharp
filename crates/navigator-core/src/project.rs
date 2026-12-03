@@ -72,6 +72,8 @@ pub struct ProjectReferenceBinding {
 pub struct Model {
     #[serde(skip)]
     pub origin: ModelOrigin,
+    #[serde(skip)]
+    pub evaluated_artifact: Option<(String, String)>,
     #[serde(
         default,
         rename = "assemblyOwnershipVersion",
@@ -406,6 +408,7 @@ impl Discovery {
         }
         Ok(Model {
             origin: ModelOrigin::RawDiscovery,
+            evaluated_artifact: None,
             assembly_ownership_version: None,
             validation_metrics: Default::default(),
             root,
@@ -731,6 +734,19 @@ fn parse_project(path: &Path) -> Result<(Project, bool, Vec<String>)> {
 }
 
 impl Model {
+    pub fn from_evaluated_file(root: &str, path: &str) -> Result<Self> {
+        use sha2::{Digest, Sha256};
+        let text = crate::foreground::read_text(Path::new(path), 64 * 1024 * 1024)?;
+        let fingerprint = format!("{:x}", Sha256::digest(text.as_bytes()));
+        let mut model = Self::from_evaluated(root, &serde_json::from_str(&text)?)?;
+        crate::validation::Generation::default().verify_file(
+            Path::new(path),
+            &fingerprint,
+            false,
+        )?;
+        model.evaluated_artifact = Some((normalize(path), fingerprint));
+        Ok(model)
+    }
     pub fn from_evaluated(root: &str, value: &Value) -> Result<Self> {
         let mut generation = crate::validation::Generation::default();
         let result = Self::from_evaluated_with(root, value, &mut generation);
@@ -792,6 +808,7 @@ impl Model {
             .unwrap_or_default();
         let model = Self {
             origin: ModelOrigin::Evaluated,
+            evaluated_artifact: None,
             assembly_ownership_version: value
                 .get("assemblyOwnershipVersion")
                 .and_then(Value::as_u64)

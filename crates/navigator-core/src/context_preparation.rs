@@ -492,6 +492,7 @@ impl ValidatedModel {
         self.metrics.publication_micros = started.elapsed().as_micros() as u64;
         self.metrics.retained_digests = self.generation.retained_digests();
         self.model.validation_metrics = current;
+        self.model.evaluated_artifact = Some((self.path, self.fingerprint));
         Ok((self.model, self.metrics))
     }
 }

@@ -412,6 +412,34 @@ fn semantic_digest(db: &Connection, descriptor: &Descriptor) -> Result<String> {
     }
     Ok(format!("{:x}", hash.finalize()))
 }
+pub(crate) struct PreparedWitness {
+    path: PathBuf,
+    database_path: PathBuf,
+    descriptor_identity: Identity,
+    database_identity: Identity,
+    #[cfg_attr(unix, allow(dead_code))]
+    descriptor_sha256: String,
+    #[cfg_attr(unix, allow(dead_code))]
+    database_sha256: String,
+}
+impl PreparedWitness {
+    pub fn valid(&self) -> Result<bool> {
+        crate::cancellation::check()?;
+        if identity(&self.path).ok().as_ref() != Some(&self.descriptor_identity)
+            || identity(&self.database_path).ok().as_ref() != Some(&self.database_identity)
+            || standalone(&self.database_path).is_err()
+        {
+            return Ok(false);
+        }
+        #[cfg(not(unix))]
+        if digest(&self.path, DESCRIPTOR_LIMIT)? != self.descriptor_sha256
+            || digest(&self.database_path, DATABASE_LIMIT)? != self.database_sha256
+        {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+}
 pub struct PreparedDatabase {
     pub db: Connection,
     pub descriptor: Descriptor,
@@ -528,6 +556,16 @@ impl PreparedDatabase {
             database_identity,
             descriptor_sha256: format!("{:x}", Sha256::digest(bytes)),
         })
+    }
+    pub(crate) fn witness(&self) -> PreparedWitness {
+        PreparedWitness {
+            path: self.path.clone(),
+            database_path: self.database_path.clone(),
+            descriptor_identity: self.descriptor_identity.clone(),
+            database_identity: self.database_identity.clone(),
+            descriptor_sha256: self.descriptor_sha256.clone(),
+            database_sha256: self.descriptor.database_sha256.clone(),
+        }
     }
     pub fn valid(&self) -> Result<bool> {
         crate::cancellation::check()?;

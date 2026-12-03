@@ -1061,6 +1061,7 @@ mod tests {
         };
         let mut model = Model {
             origin: project::ModelOrigin::RawDiscovery,
+            evaluated_artifact: None,
             assembly_ownership_version: None,
             validation_metrics: Default::default(),
             root: "/".into(),

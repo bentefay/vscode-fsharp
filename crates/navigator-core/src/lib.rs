@@ -17,6 +17,7 @@ mod possible_references;
 pub mod prepared;
 pub mod producer_contract;
 pub mod project;
+pub mod project_environments;
 pub mod syntax;
 pub mod treesitter;
 mod typeflow;
@@ -149,6 +150,8 @@ pub struct Workspace {
     request_definition_can_progress: bool,
     builtin_path: Option<String>,
     builtin_environment: Option<builtins::Environment>,
+    builtin_selection_path: Option<String>,
+    project_environments: Option<project_environments::ProjectEnvironments>,
 }
 
 fn candidate_declaration_tokens(parsed: &ParsedFile) -> impl Iterator<Item = usize> + '_ {
@@ -215,6 +218,7 @@ impl Workspace {
         let mode = Mode::parse(p.get("mode").and_then(Value::as_str).unwrap_or("indexed"))?;
         let model = Model {
             origin: project::ModelOrigin::Unknown,
+            evaluated_artifact: None,
             assembly_ownership_version: None,
             validation_metrics: Default::default(),
             root: root.clone(),
@@ -271,6 +275,8 @@ impl Workspace {
                 .and_then(Value::as_str)
                 .map(str::to_string),
             builtin_environment: None,
+            builtin_selection_path: None,
+            project_environments: None,
             type_proofs: Default::default(),
             root,
             mode,
@@ -599,10 +605,7 @@ impl Workspace {
         // Explicit evaluation/index/tree work supersedes any pending lazy job.
         self.background.context_job = None;
         let model = if let Some(path) = &self.evaluated_model_path {
-            Model::from_evaluated(
-                &self.root,
-                &serde_json::from_str(&foreground::read_text(Path::new(path), u64::MAX)?)?,
-            )?
+            Model::from_evaluated_file(&self.root, path)?
         } else {
             let (model, directories) = project::discover_with_directories(&self.root)?;
             self.discovery_directories = directories;
@@ -635,25 +638,15 @@ impl Workspace {
         Ok(())
     }
 
-    fn install_model(&mut self, model: Model) -> Result<()> {
-        self.background.context_job = None;
-        self.model = model;
-        if let Some(observation) = &mut self.demand_observation {
-            observation.invalidate();
-        }
-        self.source_contexts.clear();
-        self.instance_contexts.clear();
-        self.covered_names.clear();
-        self.index.db.execute("DELETE FROM answers", [])?;
-        self.index.retain_paths(&self.model.files)?;
-        self.index_errors
-            .retain(|path, _| self.model.files.contains(path));
+    fn install_model(&mut self, mut model: Model) -> Result<()> {
+        self.cancellation.check()?;
         // Register only known source/configuration directories, not a recursive
         // crawl through .git, toolchains, node_modules or build outputs.
         let (tx, rx) = mpsc::sync_channel(1024);
-        self.events = rx;
-        self.watcher_overflow = Default::default();
-        let overflow = self.watcher_overflow.clone();
+        let overflow = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let callback_overflow = overflow.clone();
+        let mut watcher_reliable = false;
+        let mut staged_watcher = None;
         let index_path = self.index.path.clone();
         if let Ok(mut watcher) = notify::recommended_watcher(
             move |event: notify::Result<notify::Event>| {
@@ -662,11 +655,11 @@ impl Workspace {
                     return;
                 }
                 if matches!(tx.try_send(event), Err(mpsc::TrySendError::Full(_))) {
-                    overflow.store(true, std::sync::atomic::Ordering::Release);
+                    callback_overflow.store(true, std::sync::atomic::Ordering::Release);
                 }
             },
         ) {
-            self.watcher_reliable = true;
+            watcher_reliable = true;
             let mut dirs = HashSet::from([PathBuf::from(&self.root)]);
             if let Some(parent) = self
                 .evaluated_model_path
@@ -678,12 +671,11 @@ impl Workspace {
             if self.evaluated_model_path.is_none() {
                 dirs.extend(self.discovery_directories.iter().cloned());
             }
-            for path in self
-                .model
+            for path in model
                 .files
                 .iter()
-                .chain(self.model.projects.iter().map(|p| &p.path))
-                .chain(self.model.inputs.iter())
+                .chain(model.projects.iter().map(|p| &p.path))
+                .chain(model.inputs.iter())
             {
                 self.cancellation.check()?;
                 if let Some(parent) = Path::new(path).parent() {
@@ -698,7 +690,7 @@ impl Workspace {
                 }
                 watches.insert(directory, false);
             }
-            for (root, recursive) in self.model.membership_roots() {
+            for (root, recursive) in model.membership_roots() {
                 self.cancellation.check()?;
                 let mut path = PathBuf::from(root);
                 let root_exists = path.is_dir();
@@ -720,32 +712,152 @@ impl Workspace {
                     RecursiveMode::NonRecursive
                 };
                 if watcher.watch(&dir, mode).is_err() {
-                    self.watcher_reliable = false;
+                    watcher_reliable = false;
                 }
             }
             // Close the evaluation-to-watcher registration race without reading
             // source contents; filename membership is a separate certificate.
-            if let Err(error) = self.model.validate_membership() {
-                self.watcher_reliable = false;
+            if let Err(error) = model.validate_membership() {
+                watcher_reliable = false;
                 if error.is::<foreground::Limit>() || error.is::<cancellation::Cancelled>() {
                     return Err(error);
                 }
             }
-            self._watcher = Some(watcher);
+            staged_watcher = Some(watcher);
         }
-        if !self.watcher_reliable {
-            self.model.exact = false;
-            for project in &mut self.model.projects {
+        if !watcher_reliable {
+            model.exact = false;
+            for project in &mut model.projects {
                 project.exact = false;
             }
-            self.model.diagnostics.push("Filesystem observation is incomplete; project-wide proofs are unavailable until a reliable watcher is established".into());
+            model.diagnostics.push("Filesystem observation is incomplete; project-wide proofs are unavailable until a reliable watcher is established".into());
         }
+        // Prepare watchers and validate inputs before publishing. Failures or
+        // cancellation above retain the previous model and its source contexts.
+        // Clearing durable answers before adoption is safe even if a database
+        // operation fails: it only withdraws reusable facts from the old model.
+        self.index.db.execute("DELETE FROM answers", [])?;
+        self.index.retain_paths(&model.files)?;
+        self.cancellation.check()?;
+        self.model = model;
+        self.background.context_job = None;
+        if let Some(observation) = &mut self.demand_observation {
+            observation.invalidate();
+        }
+        self.source_contexts.clear();
+        self.instance_contexts.clear();
+        self.type_proofs = Default::default();
+        // Document-only proofs depend on acknowledged bytes, not project
+        // adoption; their independent version/hash guards remain valid.
+        self.covered_names.clear();
+        self.query_domain.clear();
+        self.builtin_selection_path = None;
+        self.project_environments = None;
+        self.builtin_environment = None;
+        self.index_errors
+            .retain(|path, _| self.model.files.contains(path));
+        self.events = rx;
+        self.watcher_overflow = overflow;
+        self.watcher_reliable = watcher_reliable;
+        self._watcher = staged_watcher;
         self.refresh_context()?;
         self.refresh_snapshot()?;
         self.model_loaded = true;
         Ok(())
     }
-    fn ensure_builtins(&mut self) -> Result<bool> {
+    fn ensure_import_selection(&mut self) -> Result<()> {
+        let Some(path) = self.builtin_path.clone() else {
+            return Ok(());
+        };
+        if self.builtin_selection_path.as_deref() != Some(&path) {
+            self.builtin_environment = None;
+            self.project_environments =
+                project_environments::ProjectEnvironments::probe(&path, &self.model)?;
+            self.builtin_selection_path = Some(path);
+        }
+        Ok(())
+    }
+    fn import_environment(&self, path: &str) -> Option<&builtins::Environment> {
+        if let Some(contexts) = &self.project_environments {
+            let project = self
+                .model
+                .source_instance_project(path, self.active_project.as_deref())?;
+            contexts.environment(&project.path)
+        } else {
+            self.builtin_environment.as_ref()
+        }
+    }
+    fn ensure_builtin_project(&mut self, project_path: &str) -> Result<bool> {
+        let Some(project) = self.model.projects.iter().find(|p| p.path == project_path) else {
+            return Ok(false);
+        };
+        let Some(contexts) = &mut self.project_environments else {
+            return Ok(false);
+        };
+        if !contexts.ensure(
+            project,
+            &self.model,
+            &mut self.index.db,
+            &self.type_proofs.import_contexts,
+        )? {
+            return Ok(false);
+        }
+        self.type_proofs
+            .import_contexts
+            .insert(project_path.to_owned());
+        self.type_proofs.builtins_used = true;
+        Ok(true)
+    }
+    fn ensure_builtins(&mut self, path: &str) -> Result<bool> {
+        self.ensure_import_selection()?;
+        if self.project_environments.is_some() {
+            let Some(project) = self
+                .model
+                .source_instance_project(path, self.active_project.as_deref())
+                .map(|p| p.path.clone())
+            else {
+                return Ok(false);
+            };
+            return self.ensure_builtin_project(&project);
+        }
+        self.ensure_legacy_builtins()
+    }
+    fn import_dependencies_valid(&mut self) -> Result<bool> {
+        if let Some(contexts) = &mut self.project_environments {
+            contexts.valid(&self.model)
+        } else {
+            self.builtin_environment
+                .as_ref()
+                .map(|e| e.valid())
+                .transpose()
+                .map(|v| v.unwrap_or(false))
+        }
+    }
+    fn cached_imports_valid(&mut self, value: &Value, path: &str) -> Result<bool> {
+        if !self.ensure_builtins(path)? {
+            return Ok(false);
+        }
+        if self.project_environments.is_some() {
+            let Some(projects) = value["builtinProjectContexts"].as_array() else {
+                return Ok(false);
+            };
+            if projects.is_empty() || projects.len() > 8 {
+                return Ok(false);
+            }
+            for project in projects {
+                let Some(project) = project.as_str() else {
+                    return Ok(false);
+                };
+                if !self.ensure_builtin_project(project)? {
+                    return Ok(false);
+                }
+            }
+        } else if value.get("builtinProjectContexts").is_some() {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+    fn ensure_legacy_builtins(&mut self) -> Result<bool> {
         if self.type_proofs.builtins_used {
             return Ok(true);
         }
@@ -781,6 +893,27 @@ impl Workspace {
             .workspace_assemblies()
             .iter()
             .any(|p| !owned.contains(p))
+        {
+            return Ok(false);
+        }
+        // Legacy inventories have no project selector. They are applicable
+        // only when every project selects the same external compiler bindings;
+        // a union can otherwise inject exports from another compilation.
+        fn external(project: &project::Project) -> Vec<(&Value, &Value)> {
+            project
+                .reference_bindings
+                .iter()
+                .filter(|r| r["isWorkspace"] != true)
+                .map(|r| (&r["path"], &r["identity"]))
+                .collect::<Vec<_>>()
+        }
+        let selected = external(&self.model.projects[0]);
+        if self
+            .model
+            .projects
+            .iter()
+            .skip(1)
+            .any(|p| external(p) != selected)
         {
             return Ok(false);
         }
@@ -821,6 +954,12 @@ impl Workspace {
         }
     }
     fn ensure_metadata(&mut self) -> Result<bool> {
+        self.ensure_import_selection()?;
+        if self.project_environments.is_some() {
+            self.type_proofs.lookup_blocker =
+                Some("Project-specific catalog applicability is not certified".into());
+            return Ok(false);
+        }
         if self.type_proofs.metadata_used && self.catalog_loaded {
             return Ok(true);
         }
@@ -2540,7 +2679,7 @@ impl Workspace {
                 || cached.get("source").and_then(Value::as_str) == Some("metadata-catalog"))
                 && !self.ensure_metadata()?
                 || cached.get("builtinDependent") == Some(&Value::Bool(true))
-                    && !self.ensure_builtins()?
+                    && !self.cached_imports_valid(&cached, &path)?
             {
                 self.empty(hover, "External metadata is missing or stale")
             } else {
@@ -2639,6 +2778,16 @@ impl Workspace {
             }
             if self.type_proofs.builtins_used {
                 value["builtinDependent"] = json!(true);
+                if self.project_environments.is_some() {
+                    let mut contexts = self
+                        .type_proofs
+                        .import_contexts
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    contexts.sort();
+                    value["builtinProjectContexts"] = json!(contexts);
+                }
             }
             if value["completeness"] != "exact" {
                 if let Some(reason) = &self.type_proofs.lookup_blocker {
@@ -2649,11 +2798,7 @@ impl Workspace {
             // Persist only the native proof result; semantic oracle output never
             // leaks into indexed answers with weaker freshness guarantees.
             if self.type_proofs.metadata_used && !self.catalog_valid()?
-                || self.type_proofs.builtins_used
-                    && !self
-                        .builtin_environment
-                        .as_ref()
-                        .is_some_and(|e| e.valid().unwrap_or(false))
+                || self.type_proofs.builtins_used && !self.import_dependencies_valid()?
             {
                 value=self.empty(hover,"A proof dependency changed during this query; retry after preparing current inputs");
             }
@@ -3375,16 +3520,9 @@ impl Workspace {
             .max(self.helper.as_ref().unwrap().peak_rss_bytes);
         self.helper = None;
         let value = result?;
-        self.model = Model::from_evaluated(&self.root, &value)?;
-        if let Some(observation) = &mut self.demand_observation {
-            observation.invalidate();
-        }
+        let model = Model::from_evaluated(&self.root, &value)?;
+        self.install_model(model)?;
         self.background.raw_model = false;
-        for path in self.model.files.clone() {
-            self.refresh_file(&path, false)?;
-        }
-        self.refresh_context()?;
-        self.refresh_snapshot()?;
         Ok(self.model.tree())
     }
     pub fn document_update_trace(&self) -> Option<&Value> {
@@ -3436,6 +3574,8 @@ impl Workspace {
         stats["decompilerStarts"] = json!(self.decompiler_starts);
         stats["decompilerCacheHits"] = json!(self.decompiler_hits);
         stats["decompilerPeakRssBytes"] = json!(self.decompiler_peak);
+        stats["projectImportEnvironments"] =
+            json!(self.project_environments.as_ref().map(|p| p.stats()));
         stats["builtinEnvironmentLoaded"] = json!(self.builtin_environment.is_some());
         stats["builtinEnvironmentLoad"] =
             json!(self.builtin_environment.as_ref().map(|e| &e.load_metrics));

@@ -245,6 +245,13 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     if args.first().map(String::as_str) == Some("metadata") {
+        if args.len() == 3 && args[1] == "validate-environments" {
+            println!(
+                "{}",
+                navigator_core::project_environments::validate_file(&args[2])?
+            );
+            return Ok(());
+        }
         anyhow::ensure!(args.len() == 5 && args[1] == "prepare",
             "Usage: fsharp-navigator metadata prepare <catalog|environment> <source.json> <output.fnmeta>");
         let kind = match args[2].as_str() {
