@@ -467,9 +467,12 @@ limit. This does not change sandboxing or use a normal editor profile.
 `FSHARP_E2E_PREPARE_CONTEXT=/absolute/path/reviewed-spec.json` opts the E2E
 command into a separate preparation stage. It requires the existing original-root
 prepared descriptor and a private specification of kind
-`explicit-four-project-editor-preparation` (schema version 1). The specification
+`explicit-project-editor-preparation` (schema version 1). The legacy
+`explicit-four-project-editor-preparation` kind still requires exactly four
+projects. The specification
 pins the producer CLI, complete frozen helper manifest, assembly and packaged
-native hashes, enumerates the four expected project paths and lists the exact
+native hashes, enumerates one to eight distinct expected F# project paths inside
+the audited repository, and lists the exact
 allowed generated paths under `obj`. Compilation outputs cannot be allowlisted.
 No arbitrary command or argument array is accepted from a workspace.
 
@@ -483,7 +486,7 @@ for preparation and editor startup. Preparation uses a fresh generation, a
 measurements are separate from editor process/query measurements.
 
 Before loading generated settings only into the disposable profile, the harness
-checks reusable four-project membership, version-4 environment witnesses and
+checks the exact enumerated reusable project membership, version-4 environment witnesses and
 partial schema-3 provider coverage. Unknown provider domains stay unknown.
 Source/project/assets/config hashes and generated side effects are audited;
 original descriptors and certificates are never rewritten. The explicitly

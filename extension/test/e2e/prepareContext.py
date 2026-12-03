@@ -108,9 +108,19 @@ def validate_environment_inputs(inputs, env):
         assert actual == witness['sha256'], 'Producer/editor selector mismatch: '+name
 
 
+def validate_project_set(spec, repository):
+    projects = spec['expectedProjects']
+    assert 1 <= len(projects) <= 8 and len(projects) == len(set(projects)), 'Expected projects must be a bounded distinct set'
+    if spec['kind'] == 'explicit-four-project-editor-preparation':
+        assert len(projects) == 4, 'Legacy four-project preparation must retain four expected projects'
+    for name in projects:
+        path = Path(name)
+        assert path.is_absolute() and path.suffix == '.fsproj' and path.resolve().is_relative_to(repository), 'Expected project outside audited repository: '+name
+
+
 def prepare(spec_path, prepared, native, native_hash, env, output, report):
     spec = json.loads(spec_path.read_text())
-    assert spec['schemaVersion'] == 1 and spec['kind'] == 'explicit-four-project-editor-preparation'
+    assert spec['schemaVersion'] == 1 and spec['kind'] in {'explicit-four-project-editor-preparation', 'explicit-project-editor-preparation'}
     assert env.get('FN_DEVENV') == '1', 'Preparation must inherit the pinned finalized FN_DEVENV environment'
     assert env['TEMP'] == env['TMP'] == env['TMPDIR'] == env['FSHARP_NAVIGATOR_TMPDIR'], 'Producer and editor must share private temporary selectors'
     assert digest(native) == native_hash == spec['nativeSha256'], 'Preparation backend must be the exact packaged native'
@@ -129,7 +139,7 @@ def prepare(spec_path, prepared, native, native_hash, env, output, report):
     assert digest(assembly) == spec['assemblySha256']
     repository = Path(spec['sourceRepository']).resolve()
     assert Path(prepared['root']).resolve().is_relative_to(repository)
-    assert len(spec['expectedProjects']) == len(set(spec['expectedProjects'])) == 4
+    validate_project_set(spec, repository)
     for name in spec['allowedGeneratedPaths']:
         relative = Path(name)
         assert not relative.is_absolute() and '..' not in relative.parts and 'obj' in relative.parts

@@ -45,6 +45,16 @@ class PreparationGuards(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, 'Conflicting'):
             prepare.validate_environment_inputs([], {'Language':'one','LANGUAGE':'two'})
 
+    def test_explicit_project_set_is_bounded_exact_and_inside_audited_repository(self):
+        root = Path('/audited/repository')
+        paths = [str(root/f'Project{i}.fsproj') for i in range(7)]
+        prepare.validate_project_set({'kind':'explicit-project-editor-preparation','expectedProjects':paths}, root)
+        for wrong in [paths+[paths[0]], [str(root/f'P{i}.fsproj') for i in range(9)], ['/outside/P.fsproj'], []]:
+            with self.assertRaises(AssertionError):
+                prepare.validate_project_set({'kind':'explicit-project-editor-preparation','expectedProjects':wrong}, root)
+        with self.assertRaises(AssertionError):
+            prepare.validate_project_set({'kind':'explicit-four-project-editor-preparation','expectedProjects':paths}, root)
+
     def test_whole_command_timeout_cleans_separately_grouped_descendant(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); marker = root/'pid.json'; measurement = {}
