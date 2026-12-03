@@ -18,6 +18,13 @@ def relative_file(value):
         raise ValueError('Fixture files must be nonempty safe relative paths')
     return p
 
+def disposable_directory(retain):
+    # Nix may set TMPDIR to a long workspace path. VS Code's Linux IPC socket
+    # must fit sockaddr_un even when its own user-data directory is isolated.
+    options = {'prefix': 'fsnav-e2e-'}
+    if os.name == 'posix': options['dir'] = '/tmp'
+    return contextlib.nullcontext(tempfile.mkdtemp(**options)) if retain else tempfile.TemporaryDirectory(**options)
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('code', 'vsix', 'manifest', 'output'):
@@ -47,9 +54,7 @@ def main():
     if prepared:
         assert len(external) == len(manifest['fixtures']) == 1, 'Prepared assets must use a separate one-root suite'
         assert prepared['schemaVersion'] == 1 and external[0]['externalAsset'] == prepared['asset']
-        assert set(prepared['settings']) == {'libraryCatalogPath', 'builtinEnvironmentPath', 'evaluatedModelPath'}
-        assert all(value in prepared['hashes'] for value in prepared['settings'].values()), 'All configured assets must have pinned hashes'
-        assert {key: prepared['hashes'][value] for key, value in prepared['settings'].items()} == external[0]['assetPins'], 'Descriptor assets differ from public immutable catalog/context pins'
+        prepareContext.validate_descriptor(prepared, external[0], bool(preparation_spec))
         assert not any(c.get('edit') for c in manifest['cases']), 'Prepared original sources are read-only'
     for fixture in manifest['fixtures']:
         assert fixture.get('externalAsset') or fixture['project'] in fixture['files']
@@ -120,7 +125,7 @@ def main():
             report['noPreparation'] = 'This run consumes existing explicitly prepared assets. It does not establish default unprepared hover behavior.'
         # Retain explicitly prepared paths for independent diagnostics and
         # backend restarts. Normal suites still clean up automatically.
-        temporary = contextlib.nullcontext(tempfile.mkdtemp(prefix='fsnav-packaged-e2e-')) if preparation_spec else tempfile.TemporaryDirectory(prefix='fsnav-packaged-e2e-')
+        temporary = disposable_directory(bool(preparation_spec))
         with temporary as td:
             temp = Path(td); roots = {}; workspace_roots = {}; fixtures = temp/'fixtures'; fixtures.mkdir()
             if preparation_spec: report['retainedDisposableDirectory'] = str(temp)

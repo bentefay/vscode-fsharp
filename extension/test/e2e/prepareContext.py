@@ -1,5 +1,5 @@
 """Explicit test-only preparation in the finalized disposable editor environment."""
-import hashlib, json, os, signal, subprocess, time
+import copy, hashlib, json, os, signal, subprocess, time
 from pathlib import Path
 
 
@@ -118,13 +118,63 @@ def validate_project_set(spec, repository):
         assert path.is_absolute() and path.suffix == '.fsproj' and path.resolve().is_relative_to(repository), 'Expected project outside audited repository: '+name
 
 
+def validate_descriptor(prepared, fixture, fresh):
+    if fresh:
+        assert prepared['settings'] == {} and fixture['assetPins'] == {}, 'Fresh preparation requires an unconfigured source descriptor, not old certificates'
+        assert not prepared.get('environment'), 'Fresh preparation cannot restore old environment selectors'
+    else:
+        assert set(prepared['settings']) in ({'builtinEnvironmentPath','evaluatedModelPath'}, {'libraryCatalogPath','builtinEnvironmentPath','evaluatedModelPath'})
+        assert all(value in prepared['hashes'] for value in prepared['settings'].values()), 'All configured assets must have pinned hashes'
+        assert {key: prepared['hashes'][value] for key, value in prepared['settings'].items()} == fixture['assetPins'], 'Descriptor assets differ from immutable context pins'
+
+
+def validate_scoped_generation(generation, expected_projects, receipt, settings_override=None):
+    """Validate schema4 scoped output before it enters the disposable profile."""
+    generation=Path(generation).resolve()
+    def contained(path):
+        assert path.resolve().is_relative_to(generation), 'Scoped file escapes generation'
+        return path
+    model_path=generation/'projects.json'
+    index_path=generation/'project-environments.json'
+    model=json.loads(contained(model_path).read_text())
+    assert 1 <= len(expected_projects) <= 8 and len(set(expected_projects)) == len(expected_projects), 'Expected projects must be a bounded distinct set'
+    assert model.get('completeness')=='exact' and sorted(p['path'] for p in model.get('projects',[]))==sorted(expected_projects), 'Evaluated project set differs from the reviewed owner'
+    assert all(p.get('membershipReusable') is True and p.get('environmentCertificate',{}).get('version')==4 for p in model['projects']), 'Evaluated source membership is not reusable'
+    index=json.loads(contained(index_path).read_text())
+    assert index.get('schemaVersion')==1 and index.get('kind')=='project-import-environments' and index.get('contextVersion')==1, 'Unsupported scoped project environment index'
+    assert index['evaluatedModel']=={'path':str(model_path),'sha256':digest(model_path)}, 'Scoped index is bound to another evaluated model'
+    assert len(index['contexts'])==len(expected_projects) and sorted(r['projectPath'] for r in index['contexts'])==sorted(expected_projects), 'Scoped children do not cover exact project set'
+    for row in index['contexts']:
+        project=next(p for p in model['projects'] if p['path']==row['projectPath'])
+        assert all(row.get(k) == project.get(k) and isinstance(row.get(k), str) and row[k] for k in ['targetFramework','configuration']), 'Scoped child project variant mismatch'
+        relative=Path(row['environmentPath'])
+        assert not relative.is_absolute() and '..' not in relative.parts, 'Scoped child escapes generation'
+        child=contained(generation/relative)
+        assert child.suffix=='.fnmeta', 'Scoped child is not native prepared metadata'
+        assert digest(child)==row['environmentSha256'], 'Scoped child digest mismatch'
+        raw=contained(child.with_suffix('.json'))
+        assert raw.is_file(), 'Scoped child source is missing'
+        data=json.loads(raw.read_text()); assert data.get('schemaVersion')==4 and data.get('importContextVersion')==1, 'Scoped child source is not schema4'
+        if data.get('completeness')=='partial':
+            assert data.get('unknownDomains'), 'Provider domains must remain explicitly partial'
+            assert all(all(domain.get('coverage',{}).get(k)=='unknown' for k in ['namespaceExports','autoOpenExports','nestedTypes','members']) for domain in data['unknownDomains']), 'Provider domain was narrowed'
+        else:
+            assert data.get('completeness')=='exact' and 'unknownDomains' not in data, 'Unknown provider domains cannot be labelled exact'
+    assert len({r['environmentPath'] for r in index['contexts']})==len(expected_projects), 'Scoped child reused across projects'
+    assert receipt=={'validated':True,'contexts':len(expected_projects)} and receipt['validated'] is True and type(receipt['contexts']) is int, 'Native validation receipt is missing or incorrect'
+    settings_path=contained(generation/'settings.json'); settings=json.loads(settings_path.read_text())
+    expected={'fsharpNavigator.mode':'indexed','fsharpNavigator.evaluatedModelPath':str(model_path),'fsharpNavigator.builtinEnvironmentPath':str(index_path)}
+    assert settings==expected and (settings_override is None or settings_override==expected), 'Scoped preparation settings must omit the legacy catalog'
+    assert not any(generation.rglob('libraries.*')), 'Scoped preparation cannot publish an uncertified catalog'
+    return True
+
 def prepare(spec_path, prepared, native, native_hash, env, output, report):
     spec = json.loads(spec_path.read_text())
     assert spec['schemaVersion'] == 1 and spec['kind'] in {'explicit-four-project-editor-preparation', 'explicit-project-editor-preparation'}
     assert env.get('FN_DEVENV') == '1', 'Preparation must inherit the pinned finalized FN_DEVENV environment'
     assert env['TEMP'] == env['TMP'] == env['TMPDIR'] == env['FSHARP_NAVIGATOR_TMPDIR'], 'Producer and editor must share private temporary selectors'
     assert digest(native) == native_hash == spec['nativeSha256'], 'Preparation backend must be the exact packaged native'
-    cli = Path(spec['producerCli']); helper = Path(spec['helper']); assembly = Path(spec['assembly'])
+    cli = Path(spec['producerCli']); helper = Path(spec['helper'])
     assert cli.name == 'run' and cli.parent.name == 'bin' and cli.parent.parent.name == 'cli'
     assert digest(cli) == spec['producerCliSha256']
     manifest = Path(spec['helperManifest'])
@@ -136,7 +186,6 @@ def prepare(spec_path, prepared, native, native_hash, env, output, report):
         relative = Path(name)
         assert not relative.is_absolute() and '..' not in relative.parts
         assert digest(helper.parent/relative) == expected, 'Frozen helper manifest mismatch: '+name
-    assert digest(assembly) == spec['assemblySha256']
     repository = Path(spec['sourceRepository']).resolve()
     assert Path(prepared['root']).resolve().is_relative_to(repository)
     validate_project_set(spec, repository)
@@ -146,7 +195,7 @@ def prepare(spec_path, prepared, native, native_hash, env, output, report):
         assert relative.suffix.lower() not in {'.dll', '.pdb', '.exe', '.so'}, 'Source compilation outputs cannot be allowlisted'
     generation = output/'prepared-generation'
     assert not generation.exists(), 'Preparation requires a new generation'
-    command = [str(cli), 'prepare', '--root', prepared['root'], '--out', str(generation), '--helper', str(helper), '--assembly', str(assembly), '--native-index', '--backend', str(native), '--timeout-ms', '300000', '--metrics', str(output/'preparation-metrics.json'), '--trace-dir', str(output/'preparation-traces')]
+    command = [str(cli), 'prepare', '--root', prepared['root'], '--out', str(generation), '--helper', str(helper), '--project-contexts', '--native-index', '--backend', str(native), '--timeout-ms', '300000', '--metrics', str(output/'preparation-metrics.json'), '--trace-dir', str(output/'preparation-traces')]
     stage = {'command': command, 'generation': str(generation), 'environmentHashes': {k: hashlib.sha256(v.encode()).hexdigest() for k,v in env.items()}, 'selectors': {k:env.get(k) for k in ['TEMP','TMP','TMPDIR','FSHARP_NAVIGATOR_TMPDIR','FN_DEVENV','HOME','PATH','LANG','LC_ALL']}, 'nativeSha256': native_hash, 'helperSha256': helper_hashes[helper.name]}
     report['explicitPreparation'] = stage
     before = snapshot(repository)
@@ -158,7 +207,7 @@ def prepare(spec_path, prepared, native, native_hash, env, output, report):
         (output/'source-after-preparation.json').write_text(json.dumps(after, indent=2)+'\n')
         try: stage['sourceChanges'] = check_changes(before, after, spec['allowedGeneratedPaths'])
         finally: (output/'preparation-stage.json').write_text(json.dumps(stage, indent=2)+'\n')
-    assert digest(native) == native_hash and digest(cli) == spec['producerCliSha256'] and digest(manifest) == spec['helperManifestSha256'] and digest(assembly) == spec['assemblySha256'], 'Preparation executable inputs changed'
+    assert digest(native) == native_hash and digest(cli) == spec['producerCliSha256'] and digest(manifest) == spec['helperManifestSha256'], 'Preparation executable inputs changed'
     assert all(digest(helper.parent/name) == expected for name, expected in helper_hashes.items()), 'Frozen helper changed during preparation'
     model = json.loads((generation/'projects.json').read_text())
     projects = model['projects']
@@ -167,29 +216,37 @@ def prepare(spec_path, prepared, native, native_hash, env, output, report):
         certificate = project['environmentCertificate']
         assert project['membershipReusable'] is True and certificate['version'] == 4 and certificate['contract'] == 'dotnet-msbuild-observed-v4'
         validate_environment_inputs(certificate['inputs'], env)
-    builtins = json.loads((generation/'builtins.json').read_text())
-    assert builtins['schemaVersion'] == 3 and builtins['completeness'] == 'partial' and builtins['unknownDomains']
-    assert all(all(d['coverage'].get(k) == 'unknown' for k in ['namespaceExports','autoOpenExports','nestedTypes','members']) for d in builtins['unknownDomains'])
+    # Capture the exact packaged engine receipt in the same finalized environment.
+    # The producer's success alone is not a native validation receipt.
+    validation = {'command': [str(native), 'metadata', 'validate-environments', str(generation/'project-environments.json')]}
+    stage['nativeValidation'] = validation
+    receipt_path = output/'native-validation.json'
+    with receipt_path.open('w') as log:
+        bounded_command(validation['command'], env, log, validation, timeout=60)
+    receipt = json.loads(receipt_path.read_text())
+    validate_scoped_generation(generation, spec['expectedProjects'], receipt)
+    validation['receipt'] = receipt
     settings = json.loads((generation/'settings.json').read_text())
-    expected = {'fsharpNavigator.mode': 'indexed', 'fsharpNavigator.evaluatedModelPath': str(generation/'projects.json'), 'fsharpNavigator.libraryCatalogPath': str(generation/'libraries.fnmeta'), 'fsharpNavigator.builtinEnvironmentPath': str(generation/'builtins.fnmeta')}
-    assert settings == expected, 'Unexpected preparation settings or runtime fallback'
-    prepared['settings'] = {k.removeprefix('fsharpNavigator.'):v for k,v in settings.items() if k != 'fsharpNavigator.mode'}
+    updated = copy.deepcopy(prepared)
+    updated['settings'] = {k.removeprefix('fsharpNavigator.'):v for k,v in settings.items() if k != 'fsharpNavigator.mode'}
     # Only a new descriptor receives the newly observed design-time inputs;
     # the original descriptor/certificates are never rewritten.
     for relative in stage['sourceChanges']['generated']:
         path = repository/relative
-        prepared['hashes'].pop(str(path), None)
-        if path.is_file(): prepared['hashes'][str(path)] = digest(path)
+        updated['hashes'].pop(str(path), None)
+        if path.is_file(): updated['hashes'][str(path)] = digest(path)
     for witness in model['inputHashes']:
         path = Path(witness['path'])
         if path.is_file():
             assert digest(path) == witness['sha256'], 'New model input changed before editor startup'
-            prepared['hashes'][str(path)] = witness['sha256']
+            updated['hashes'][str(path)] = witness['sha256']
         elif path.is_dir():
-            if str(path) not in prepared['directories']: prepared['directories'].append(str(path))
-        elif str(path) not in prepared['missingPaths']: prepared['missingPaths'].append(str(path))
+            if str(path) not in updated['directories']: updated['directories'].append(str(path))
+        elif str(path) not in updated['missingPaths']: updated['missingPaths'].append(str(path))
     for path in generation.rglob('*'):
-        if path.is_file(): prepared['hashes'][str(path)] = digest(path)
+        assert path.resolve().is_relative_to(generation.resolve()), 'Scoped generation contains escaping link'
+        if path.is_file(): updated['hashes'][str(path)] = digest(path)
     stage.update(projects=len(projects), files=sum(len(p['files']) for p in projects), environmentCoverage='partial; provider exports remain unknown', validated=True)
-    (output/'prepared-descriptor-generated.json').write_text(json.dumps(prepared, indent=2)+'\n')
+    (output/'prepared-descriptor-generated.json').write_text(json.dumps(updated, indent=2)+'\n')
     (output/'preparation-stage.json').write_text(json.dumps(stage, indent=2)+'\n')
+    prepared.clear(); prepared.update(updated)
