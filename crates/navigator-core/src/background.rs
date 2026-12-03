@@ -176,6 +176,15 @@ impl Workspace {
             && self.background.requested
             && matches!(self.background.phase, "idle" | "scanning" | "indexing")
     }
+    pub(crate) fn request_contextual_preparation(&mut self) {
+        self.background.summary_project = 0;
+        self.background.summary_file = 0;
+        self.background.summaries_available = 0;
+        self.background.summaries_unavailable = 0;
+        self.background.requested = true;
+        self.background.phase = "indexing";
+        self.background.reason = None;
+    }
     pub(crate) fn restart_raw_discovery(&mut self) -> Result<()> {
         if self.evaluated_model_path.is_none() && self.mode == Mode::Indexed {
             self.invalidate_background_model()?;

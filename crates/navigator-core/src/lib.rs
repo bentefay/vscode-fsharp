@@ -1343,6 +1343,9 @@ impl Workspace {
                 let force = p.get("force").and_then(Value::as_bool).unwrap_or(false);
                 if force {
                     self.index.retry_prepared_refusals()?;
+                    // Clearing a ready refusal must schedule its idle retry,
+                    // not leave each foreground query to repeat the full parse.
+                    self.request_contextual_preparation();
                 }
                 let mut changed = force;
                 for path in self.model.files.clone() {

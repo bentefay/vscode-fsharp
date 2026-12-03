@@ -5856,6 +5856,68 @@ mod tests {
         (path, ws)
     }
     #[test]
+    fn nominal_force_index_reschedules_ready_transient_refusal_preparation() {
+        let (path, mut ws) = ordered_source_fixture(
+            "module Consumer\nopen Domain\nlet read (value:Target) = value\n",
+            &[("Data.fs", "module Domain\ntype Target = { Value:int }\n")],
+        );
+        ws.dispatch("workspace/index", &json!({})).unwrap();
+        let context = ws.model.projects[0].source_context();
+        ws.index
+            .parsed_in(path.join("Main.fs").to_str().unwrap(), &context)
+            .unwrap();
+        ws.background.requested = true;
+        for pass in 0..2 {
+            if pass == 1 {
+                ws.dispatch("workspace/index", &json!({"force":true}))
+                    .unwrap();
+                assert!(
+                    ws.background_pending(),
+                    "Force-index must schedule contextual retry even after ready"
+                );
+            }
+            {
+                let _budget = crate::document_budget::Scope::indexed(std::time::Duration::ZERO);
+                for _ in 0..20 {
+                    if !ws.background_pending() {
+                        break;
+                    }
+                    ws.background_step(crate::cancellation::CancellationToken::new())
+                        .unwrap();
+                }
+            }
+            assert_eq!(ws.background.phase, "ready");
+            assert_eq!(
+                ws.background.status()["sourceSummaryPreparation"]["unavailable"],
+                1
+            );
+            let parses = ws.index.counters.files_parsed;
+            for _ in 0..2 {
+                let answer = query(&mut ws, &path, "navigation/definition", 2, 16);
+                assert_eq!(answer["completeness"], "unavailable", "{answer}");
+                assert!(answer["locations"].as_array().unwrap().is_empty());
+            }
+            assert!(ws.index.counters.files_parsed <= parses + 2, "Only the bounded same-source candidate parse may repeat; the contextual refusal must be reused");
+        }
+        ws.dispatch("workspace/index", &json!({"force":true}))
+            .unwrap();
+        for _ in 0..20 {
+            if !ws.background_pending() {
+                break;
+            }
+            ws.background_step(crate::cancellation::CancellationToken::new())
+                .unwrap();
+        }
+        let answer = query(&mut ws, &path, "navigation/definition", 2, 16);
+        assert_eq!(answer["completeness"], "exact", "{answer}");
+        assert_eq!(
+            answer["locations"],
+            json!([{"uri":project::uri(path.join("Data.fs").to_str().unwrap()),"range":{"start":{"line":1,"character":5},"end":{"line":1,"character":11}}}])
+        );
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
     fn nominal_background_preparation_disk_revalidation_advances_snapshot() {
         let (path, mut ws) = ordered_source_fixture(
             "module Consumer\nopen Domain\nlet read (value:Target) = value\n",
