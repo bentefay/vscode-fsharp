@@ -47,7 +47,13 @@ struct Extractor<'a> {
     method_owner_eligibility: HashMap<usize, bool>,
 }
 
+#[cfg_attr(test, track_caller)]
 fn children(n: Node<'_>) -> Vec<Node<'_>> {
+    #[cfg(test)]
+    crate::document_budget::profile_work(
+        std::panic::Location::caller().line(),
+        n.named_child_count() + 1,
+    );
     if !crate::document_budget::spend(n.named_child_count() + 1) {
         return Vec::new();
     }
@@ -86,6 +92,7 @@ fn preceding_leaf(mut node: Node<'_>) -> Option<Node<'_>> {
     }
 }
 
+#[cfg_attr(test, track_caller)]
 fn method_children(n: Node<'_>) -> Vec<Node<'_>> {
     children(n)
         .into_iter()
@@ -265,7 +272,11 @@ fn parse_impl(source: &str, signature: bool) -> ParsedFile {
         "FSHARP_NAVIGATOR_PARSE_MS",
         1500,
     )));
+    #[cfg(test)]
+    crate::document_budget::profile_checkpoint("start");
     let parsed = parse_impl_with_projection(source, signature, true, false);
+    #[cfg(test)]
+    crate::document_budget::profile_checkpoint("complete");
     if let Some(reason) = crate::document_budget::reason() {
         unavailable(source, reason)
     } else {
@@ -370,42 +381,8 @@ fn parse_impl_with_projection(
         let reason = exhausted.unwrap_or("Syntax parser could not complete");
         return unavailable(source, reason);
     };
-    // Check depth iteratively before any recursive syntax helper sees the tree.
-    // This visits all children, including punctuation; no recovered subtree can
-    // bypass the bound. Indexed input has a larger, still finite tree budget.
-    {
-        let (max_depth, max_nodes) = if document {
-            (64, 50_000)
-        } else {
-            (128, 200_000)
-        };
-        let mut pending = vec![(tree.root_node(), 0usize)];
-        let mut nodes = 0usize;
-        while let Some((node, depth)) = pending.pop() {
-            nodes += 1;
-            if depth > max_depth || nodes > max_nodes {
-                crate::document_budget::stop(if depth > max_depth {
-                    if document {
-                        "document-depth-budget"
-                    } else {
-                        "syntax-depth-budget"
-                    }
-                } else {
-                    if document {
-                        "document-node-budget"
-                    } else {
-                        "syntax-node-budget"
-                    }
-                });
-                return unavailable(source, "Syntax depth/node budget exhausted");
-            }
-            if !crate::document_budget::spend(node.child_count() as usize + 1) {
-                return unavailable(source, "Document extraction budget exhausted");
-            }
-            let mut cursor = node.walk();
-            pending.extend(node.children(&mut cursor).map(|child| (child, depth + 1)));
-        }
-    }
+    #[cfg(test)]
+    crate::document_budget::profile_checkpoint("tree");
     let mut lines = vec![0usize];
     for (i, b) in source.bytes().enumerate() {
         if b == b'\n' {
@@ -426,18 +403,65 @@ fn parse_impl_with_projection(
     let mut operator_uses = Vec::new();
     let mut operator_proofs_complete =
         !signature && projection.is_none() && !tree.root_node().has_error();
-    let mut stack = vec![tree.root_node()];
-    while let Some(n) = stack.pop() {
-        if !crate::document_budget::spend(1) {
+    // Validate every node while collecting tokens, before recursive extraction.
+    // Fusing these iterative walks avoids revisiting the entire tree; comments
+    // and atomic operator children still count toward depth/node/work limits.
+    let (max_depth, max_nodes) = if document {
+        (64, 50_000)
+    } else {
+        (128, 200_000)
+    };
+    let mut nodes = 0usize;
+    let mut fact_nodes = Vec::new();
+    let mut stack = vec![(tree.root_node(), 0usize, true, true)];
+    while let Some((n, depth, emit, facts)) = stack.pop() {
+        nodes += 1;
+        if depth > max_depth || nodes > max_nodes {
+            crate::document_budget::stop(if depth > max_depth {
+                if document {
+                    "document-depth-budget"
+                } else {
+                    "syntax-depth-budget"
+                }
+            } else if document {
+                "document-node-budget"
+            } else {
+                "syntax-node-budget"
+            });
+            #[cfg(test)]
+            if std::env::var_os("FSHARP_SYNTAX_PROFILE").is_some() {
+                eprintln!(
+                    "syntax-tree-limit depth={depth} nodes={nodes} kind={}",
+                    n.kind()
+                );
+            }
+            return unavailable(source, "Syntax depth/node budget exhausted");
+        }
+        if !crate::document_budget::spend(n.child_count() as usize + 1) {
             return unavailable(source, "Document token budget exhausted");
         }
         if crate::cancellation::is_cancelled() {
             return unavailable(source, "Syntax parse was cancelled");
         }
-        if matches!(
+        let comment = matches!(
             n.kind(),
             "line_comment" | "block_comment" | "comment" | "xml_doc"
-        ) {
+        );
+        let child_emit = emit && !comment && n.kind() != "op_identifier";
+        // Preserve named pre-order and recovered-subtree pruning for the
+        // later fact pass, without walking every child edge a third time.
+        let child_facts = facts && n.is_named() && !n.is_error() && !n.is_missing();
+        if child_facts && type_fact_kind(n.kind()) {
+            fact_nodes.push(n);
+        }
+        let mut cursor = n.walk();
+        let mut cs: Vec<_> = n
+            .children(&mut cursor)
+            .map(|child| (child, depth + 1, child_emit, child_facts))
+            .collect();
+        cs.reverse();
+        stack.extend(cs);
+        if !emit || comment {
             continue;
         }
         if matches!(n.kind(), "preproc_if" | "fsi_directive_decl")
@@ -534,13 +558,10 @@ fn parse_impl_with_projection(
                 end_column: column + raw.encode_utf16().count() as u32,
                 ident,
             });
-        } else {
-            let mut c = n.walk();
-            let mut cs: Vec<_> = n.children(&mut c).collect();
-            cs.reverse();
-            stack.extend(cs);
         }
     }
+    #[cfg(test)]
+    crate::document_budget::profile_checkpoint("guard-and-tokens");
     let token_by_start = tokens
         .iter()
         .enumerate()
@@ -626,7 +647,11 @@ fn parse_impl_with_projection(
             top: true,
         },
     );
-    x.extract_type_facts(tree.root_node());
+    #[cfg(test)]
+    crate::document_budget::profile_checkpoint("bindings");
+    x.extract_type_facts(fact_nodes);
+    #[cfg(test)]
+    crate::document_budget::profile_checkpoint("type-facts");
     x.parsed
         .method_declarations
         .sort_by_key(|m| x.parsed.tokens[m.token].start);
@@ -1107,6 +1132,16 @@ impl Extractor<'_> {
                 "Tree-sitter recovered incomplete or unsupported syntax",
             );
             self.non_value(node);
+            return;
+        }
+        // A complete identifier path cannot declare a local or change scope.
+        // Its tokens, depth and error-free shape were checked by the first walk;
+        // type/qualifier roles are still handled independently in the fact pass.
+        if matches!(
+            node.kind(),
+            "identifier" | "long_identifier" | "long_identifier_or_op" | "op_identifier"
+        ) && !node.has_error()
+        {
             return;
         }
         match node.kind() {
@@ -1642,6 +1677,9 @@ impl Extractor<'_> {
             _ => {
                 // Explicit scoped expressions carry their own lifetime. Generic
                 // expression traversal never turns a nested let into an export.
+                if node.named_child_count() == 0 {
+                    return;
+                }
                 let next = Context {
                     top: false,
                     ..ctx.clone()
@@ -2565,6 +2603,40 @@ impl Extractor<'_> {
 
 // Additional navigation facts are collected while the transient tree is alive.
 // They describe syntax and token identity, never a whole-program inferred graph.
+// Keep this dispatch domain aligned with extract_type_facts. Other named nodes
+// are visited for structural validation and bindings, but have no fact handler.
+fn type_fact_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "long_identifier_or_op"
+            | "dot_expression"
+            | "record_type_defn"
+            | "anon_type_defn"
+            | "union_type_defn"
+            | "enum_type_defn"
+            | "type_abbrev_defn"
+            | "prefixed_expression"
+            | "object_expression"
+            | "application_expression"
+            | "infix_expression"
+            | "match_expression"
+            | "simple_type"
+            | "generic_type"
+            | "postfix_type"
+            | "union_type_case"
+            | "union_type_field"
+            | "enum_type_case"
+            | "rule"
+            | "record_pattern"
+            | "anon_record_expression"
+            | "typed_pattern"
+            | "brace_expression"
+            | "function_or_value_defn"
+            | "value_definition"
+            | "method_or_prop_defn"
+            | "class_as_reference"
+    )
+}
 impl Extractor<'_> {
     fn token(&self, node: Node<'_>) -> Option<usize> {
         self.token_by_start
@@ -3421,12 +3493,23 @@ impl Extractor<'_> {
             end: node.end_byte(),
         });
     }
-    fn extract_type_facts(&mut self, root: Node<'_>) {
+    fn extract_type_facts(&mut self, nodes: Vec<Node<'_>>) {
         let declaration_tokens: HashSet<usize> =
             self.parsed.declarations.iter().map(|d| d.token).collect();
-        let mut stack = vec![root];
-        while let Some(node) = stack.pop() {
+        let mut skip_until = 0;
+        for node in nodes {
+            if node.start_byte() < skip_until {
+                continue;
+            }
             if !crate::document_budget::spend(1) {
+                #[cfg(test)]
+                if std::env::var_os("FSHARP_SYNTAX_PROFILE").is_some() {
+                    eprintln!(
+                        "syntax-fact-limit byte={} kind={}",
+                        node.start_byte(),
+                        node.kind()
+                    );
+                }
                 return;
             }
             if crate::cancellation::is_cancelled() {
@@ -3452,6 +3535,7 @@ impl Extractor<'_> {
                 {
                     let Some(token) = type_declaration_name(header).and_then(|n| self.token(n))
                     else {
+                        skip_until = node.end_byte();
                         continue;
                     };
                     self.parsed.nominal_declarations.push(NominalDeclaration {
@@ -3697,9 +3781,6 @@ impl Extractor<'_> {
                 }
                 _ => {}
             }
-            let mut cs = children(node);
-            cs.reverse();
-            stack.extend(cs);
         }
         let expression_members: HashSet<_> = self
             .parsed
@@ -5742,6 +5823,70 @@ fn is_type_node(k: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn serializer_shape_preserves_declarations_and_scopes_within_work_limit() {
+        let mut source = String::from("module Wire\n");
+        for n in 0..300 {
+            source.push_str(&format!("module Group{n} =\n    let encode (x:Item) =\n        Encode.object\n            ([ (\"first\", Encode.int x.First)\n               (\"second\", Encode.string x.Second)\n               (\"third\", Encode.bool x.Third)\n               (\"fourth\", Encode.int x.Fourth) ]\n             |> List.filter (fun (_, value) -> value.Type <> Token.Null))\n    let decode (get:Decode.IGetters) : Item =\n        {{ First = get.Required.Field \"first\" Decode.int\n          Second = get.Required.Field \"second\" Decode.string\n          Third = get.Required.Field \"third\" Decode.bool\n          Fourth = get.Required.Field \"fourth\" Decode.int }}\n"));
+        }
+        let parsed = parse(&source);
+        assert!(
+            !parsed.tokens.is_empty(),
+            "Real serializer shape must fit bounded extraction: {:?}",
+            parsed.reasons
+        );
+        for (module, line) in [("Wire.Group0", 2), ("Wire.Group299", 2 + 299 * 13)] {
+            let declaration = parsed
+                .declarations
+                .iter()
+                .find(|d| d.name == "encode" && parsed.module_at(d.token) == Some(module))
+                .unwrap();
+            assert_eq!(
+                serde_json::json!(parsed.tokens[declaration.token].range()),
+                serde_json::json!({"start":{"line":line,"character":8},"end":{"line":line,"character":14}})
+            );
+        }
+        assert_eq!(parsed.modules.len(), 301);
+        assert_eq!(parsed.function_value_heads.len(), 600);
+    }
+    #[test]
+    #[ignore = "explicit read-only source profiling through cli/bin/run test syntax-profile"]
+    fn actual_source_syntax_profile() {
+        let manifest = std::env::var("FSHARP_SYNTAX_PROFILE").unwrap();
+        let paths: Vec<serde_json::Value> =
+            serde_json::from_str(&std::fs::read_to_string(manifest).unwrap()).unwrap();
+        assert!(!paths.is_empty() && paths.len() <= 8);
+        for entry in paths {
+            let path = entry.as_str().or_else(|| entry["path"].as_str()).unwrap();
+            let source = std::fs::read_to_string(&path).unwrap();
+            assert!(source.len() <= 8 * 1024 * 1024);
+            eprintln!(
+                "syntax-source {}",
+                serde_json::json!({"path":path,"bytes":source.len(),"blake3":blake3::hash(source.as_bytes()).to_hex().to_string()})
+            );
+            let parsed = parse(&source);
+            eprintln!(
+                "syntax-result {}",
+                serde_json::json!({"tokens":parsed.tokens.len(),"declarations":parsed.declarations.len(),"modules":parsed.modules.len(),"supported":parsed.supported,"reasons":parsed.reasons})
+            );
+            if let Some(name) = entry["expectedDeclaration"]["name"].as_str() {
+                let declaration = parsed
+                    .declarations
+                    .iter()
+                    .find(|d| d.name == name)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "Authored declaration unavailable in {path}: {:?}",
+                            parsed.reasons
+                        )
+                    });
+                assert_eq!(
+                    serde_json::json!(parsed.tokens[declaration.token].range()),
+                    entry["expectedDeclaration"]["range"]
+                );
+            }
+        }
+    }
     #[test]
     fn document_indexed_parse_does_not_charge_unrelated_process_residency() {
         for signature in [false, true] {

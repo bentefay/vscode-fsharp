@@ -236,6 +236,11 @@ export class TestCommand extends Command {
     if (this.layer === 'foreign-coverage') { await exec('cargo', ['test', '--workspace', '--locked', 'foreign_project_metadata_']); return; }
     if (this.layer === 'method-applicability') { await exec('cargo', ['test', '--workspace', '--locked', 'instance_method_']); return; }
     if (this.layer === 'native') { await exec('cargo', ['test', '--workspace', '--locked']); return; }
+    if (this.layer === 'syntax-profile') {
+      if (!process.env.FSHARP_SYNTAX_PROFILE) throw new Error('FSHARP_SYNTAX_PROFILE must name a private source-path manifest.');
+      await exec('cargo', ['test', '-p', 'navigator-core', '--release', '--locked', 'actual_source_syntax_profile', '--', '--ignored', '--nocapture']); return;
+    }
+    if (this.layer === 'syntax-extraction') { await exec('cargo', ['test', '--workspace', '--locked', 'serializer_shape', '--', '--nocapture']); return; }
     if (this.layer === 'ordered-source') { await exec('cargo', ['test', '--workspace', '--locked', 'ordered_source_', '--', '--nocapture']); return; }
     if (this.layer === 'nominal-visibility') { await exec('cargo', ['test', '--workspace', '--locked', 'nominal_', '--', '--nocapture']); return; }
     if (this.layer === 'candidate-budget') {

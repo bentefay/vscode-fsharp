@@ -86,3 +86,42 @@ pub(crate) fn reason() -> Option<&'static str> {
     spend(0);
     CURRENT.with(|c| c.borrow().as_ref().and_then(|b| b.reason))
 }
+
+#[cfg(test)]
+thread_local! {
+    static PROFILE_WORK: RefCell<std::collections::HashMap<u32, usize>> = RefCell::new(std::collections::HashMap::new());
+    static PROFILE_ENABLED: bool = std::env::var_os("FSHARP_SYNTAX_PROFILE").is_some();
+}
+#[cfg(test)]
+pub(crate) fn profile_work(line: u32, units: usize) {
+    if PROFILE_ENABLED.with(|enabled| *enabled) {
+        PROFILE_WORK.with(|work| *work.borrow_mut().entry(line).or_default() += units);
+    }
+}
+#[cfg(test)]
+pub(crate) fn profile_checkpoint(stage: &str) {
+    if std::env::var_os("FSHARP_SYNTAX_PROFILE").is_some() {
+        CURRENT.with(|c| {
+            if let Some(b) = c.borrow().as_ref() {
+                eprintln!(
+                    "syntax-profile {}",
+                    serde_json::json!({
+                        "stage": stage, "remainingWork": b.remaining,
+                        "elapsedMicros": b.started.elapsed().as_micros(), "reason": b.reason
+                    })
+                );
+                PROFILE_WORK.with(|work| {
+                    let mut rows = std::mem::take(&mut *work.borrow_mut())
+                        .into_iter()
+                        .collect::<Vec<_>>();
+                    rows.sort_by_key(|(_, units)| std::cmp::Reverse(*units));
+                    rows.truncate(12);
+                    eprintln!(
+                        "syntax-children-work {}",
+                        serde_json::json!({"stage":stage,"callSites":rows})
+                    );
+                });
+            }
+        });
+    }
+}
