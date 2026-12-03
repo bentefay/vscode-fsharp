@@ -47,7 +47,7 @@ module Evaluation =
             yield! arguments path tfm configuration
             if targets then yield "-target:Compile"
             yield "-getProperty:TargetFramework,TargetFrameworks,TargetPath,TargetRefPath,MSBuildAllProjects,ProjectAssetsFile,MSBuildToolsPath,NuGetPackageRoot,EnableDefaultCompileItems"
-            yield "-getItem:Compile,ProjectReference,ReferencePath,ReferencePathWithRefAssemblies,FscCommandLineArgs"
+            yield "-getItem:Compile,ProjectReference,ProjectReferenceWithConfiguration,ReferencePath,ReferencePathWithRefAssemblies,FscCommandLineArgs"
         ]
         let code, output, errors = Processes.runWithEnvironment EvaluationEnvironment.overrides (Processes.dotnet()) arguments (Path.GetDirectoryName path) 120000
         if code <> 0 then failwith $"MSBuild evaluation failed for {path}: {errors}\n{output}"
@@ -114,6 +114,16 @@ module Evaluation =
         // inferred owner based on a directory or assembly basename.
         let selectedAssemblies=HashSet<string>(assemblies,Paths.comparer)
         let projectReferenceBindings=refs |> Array.distinct |> Array.map(fun reference ->
+            // Only the configured, post-target item records MSBuild's evaluated
+            // default and property expansion. Empty selected paths alone never
+            // establish a build-only edge; missing/conflicting values are unknown.
+            let relevance=items "ProjectReferenceWithConfiguration"
+                          |> Array.filter(fun item -> Paths.comparer.Equals(getPath item,reference))
+                          |> Array.map(fun item ->
+                              match Boolean.TryParse(Json.str "ReferenceOutputAssembly" "" item) with
+                              | true,value -> Nullable value
+                              | _ -> Nullable()) |> Array.distinct
+            let referenceOutputAssembly=if relevance.Length=1 then relevance[0] else Nullable()
             let selected=referenceItems |> Array.choose(fun item ->
                 let image=getPath item
                 let origins=[|"MSBuildSourceProjectFile";"ProjectReferenceOriginalItemSpec";"OriginalProjectReferenceItemSpec"|]
@@ -121,7 +131,7 @@ module Evaluation =
                             |> Array.map(Paths.absolute dir) |> Array.distinct
                 if selectedAssemblies.Contains image && origins.Length=1 && Paths.comparer.Equals(origins[0],reference)
                 then Some image else None) |> Array.distinct
-            {projectPath=reference;assemblyPaths=selected})
+            {projectPath=reference;assemblyPaths=selected;referenceOutputAssembly=referenceOutputAssembly})
         let ownAssemblies = [|property "TargetPath" evaluated;property "TargetRefPath" evaluated|] |> Array.filter((<>) "") |> Array.map(Paths.absolute dir)
         let workspaceAssemblies = Array.append projectAssemblies ownAssemblies |> Array.distinct
         let imports = (property "MSBuildAllProjects" evaluated).Split(';',StringSplitOptions.RemoveEmptyEntries)

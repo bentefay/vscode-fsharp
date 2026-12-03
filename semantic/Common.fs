@@ -79,7 +79,7 @@ module Fingerprints =
     let state path = if File.Exists path then file path elif Directory.Exists path then {path=Paths.canonical path;sha256="directory"} else {path=Paths.canonical path;sha256="missing"}
 type ProjectItem = { path: string; virtualPath: string; compileIndex: int }
 type ReferenceBinding = { path: string; identity: string; exists: bool; isWorkspace: bool }
-type ProjectReferenceBinding = { projectPath: string; assemblyPaths: string array }
+type ProjectReferenceBinding = { projectPath: string; assemblyPaths: string array; referenceOutputAssembly: Nullable<bool> }
 type SourceMembership = { root:string; recursive:bool; extensions:string array; excludedDirectories:string array; sha256:string; entries:int }
 type EnvironmentInput = { name:string; sha256:string }
 type EnvironmentCertificate = { version:int; contract:string; toolchain:string; inputs:EnvironmentInput array; traceInvocations:int; positiveReads:int; negativeReads:int; globalization:JsonNode }

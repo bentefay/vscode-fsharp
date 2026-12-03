@@ -155,7 +155,7 @@ test('foreign binaries reach catalog and environment requests without source exc
   writeFileSync(foreign, 'selection fixture, not metadata');
   const source = path.join(f.directory, 'P.dll');
   const model = { assemblyOwnershipVersion: 1, completeness: 'exact', projects: [{path: path.join(f.directory, 'P.fsproj'),
-    references: [path.join(f.directory, 'C.csproj')], projectReferenceBindings: [{projectPath: path.join(f.directory, 'C.csproj'), assemblyPaths: [foreign]}],
+    references: [path.join(f.directory, 'C.csproj')], projectReferenceBindings: [{projectPath: path.join(f.directory, 'C.csproj'), assemblyPaths: [foreign], referenceOutputAssembly: true}],
     outputPath: source, sourceAssemblyPaths: [source], workspaceAssemblyReferences: [source],
     assemblyReferences: [foreign], referenceBindings: [{path: foreign, isWorkspace: false, exists: true}] }] };
   writeFileSync(f.modelPath, JSON.stringify(model));
@@ -175,12 +175,15 @@ test('foreign binaries reach catalog and environment requests without source exc
 test('edge omission, spoofing, duplicate ownership and absent images cannot certify foreign coverage', t => {
   const base = { assemblyOwnershipVersion: 1, completeness: 'exact', projects: [{path: '/fixture/P.fsproj',
     outputPath: '/fixture/P.dll', sourceAssemblyPaths: ['/fixture/P.dll'], workspaceAssemblyReferences: ['/fixture/P.dll'],
-    references: ['/fixture/C.csproj'], projectReferenceBindings: [{projectPath: '/fixture/C.csproj', assemblyPaths: ['/fixture/C.dll']}],
+    references: ['/fixture/C.csproj'], projectReferenceBindings: [{projectPath: '/fixture/C.csproj', assemblyPaths: ['/fixture/C.dll'], referenceOutputAssembly: true}],
     assemblyReferences: ['/fixture/C.dll'], referenceBindings: [{path: '/fixture/C.dll', isWorkspace: false, exists: true}] }] };
   const cases = [
     ['omitted-field', model => { delete model.projects[0].projectReferenceBindings; }, /represented-source assembly provenance/],
     ['omitted-edge', model => { model.projects[0].projectReferenceBindings = []; }, /image provenance/],
     ['empty-foreign-edge', model => { model.projects[0].projectReferenceBindings[0].assemblyPaths = []; }, /Unknown metadata coverage/],
+    ['missing-relevance', model => { delete model.projects[0].projectReferenceBindings[0].referenceOutputAssembly; }, /Unknown metadata coverage/],
+    ['unknown-relevance', model => { model.projects[0].projectReferenceBindings[0].referenceOutputAssembly = null; }, /Unknown metadata coverage/],
+    ['false-with-selected-image', model => { model.projects[0].projectReferenceBindings[0].referenceOutputAssembly = false; }, /Unknown metadata coverage/],
     ['unselected-image', model => { model.projects[0].projectReferenceBindings[0].assemblyPaths = ['/fixture/Other.dll']; }, /image provenance/],
     ['wrong-project', model => { model.projects[0].projectReferenceBindings[0].projectPath = '/fixture/Other.csproj'; }, /image provenance/],
     ['duplicate-edge', model => { model.projects[0].projectReferenceBindings.push(model.projects[0].projectReferenceBindings[0]); }, /image provenance/],
@@ -202,6 +205,17 @@ test('edge omission, spoofing, duplicate ownership and absent images cannot cert
     assert.match(result.stdout + result.stderr, diagnostic, name);
     assert.equal(existsSync(f.calls), false, name+' must stop before metadata loading');
   }
+});
+
+test('an evaluated build-only project reference is excluded before metadata loading', t => {
+  const f = fixture(t, {assemblyOwnershipVersion: 1, completeness: 'exact', projects: [{path: '/fixture/P.fsproj',
+    outputPath: '/fixture/P.dll', sourceAssemblyPaths: ['/fixture/P.dll'], workspaceAssemblyReferences: ['/fixture/P.dll'],
+    references: ['/fixture/C.csproj'], projectReferenceBindings: [{projectPath: '/fixture/C.csproj', assemblyPaths: [], referenceOutputAssembly: false}],
+    assemblyReferences: [], referenceBindings: []}]});
+  const result = f.run('libraries', 'environment', '--root', f.directory, '--model', f.modelPath, '--output', path.join(f.directory, 'environment.json'));
+  assert.notEqual(result.status, 0, 'The deliberately empty helper response cannot certify metadata');
+  assert.doesNotMatch(result.stdout + result.stderr, /Unknown metadata coverage|image provenance/);
+  assert.equal(existsSync(f.calls), true, 'Build-only edge must not require an imported image');
 });
 
 test('positive metadata rows do not substitute for every selected image witness', t => {

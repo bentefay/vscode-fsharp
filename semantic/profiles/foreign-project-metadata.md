@@ -32,7 +32,12 @@ checks. It is preserved in `foreign-project-effective-before/report.json`.
 No equivalence is inferred from assembly identity or filename.
 
 Each project also carries `projectReferenceBindings` rows
-`{projectPath, assemblyPaths}`. Selected images are linked only through explicit
+`{projectPath, assemblyPaths, referenceOutputAssembly}`. The nullable boolean
+comes only from post-Compile `ProjectReferenceWithConfiguration` metadata,
+including MSBuild's evaluated default. A false value with no selected images
+excludes a build-only edge. True requires selected images; false with images,
+missing/null relevance or ambiguous configured metadata remains unknown.
+Selected images are linked only through explicit
 MSBuildSourceProjectFile / ProjectReferenceOriginalItemSpec /
 OriginalProjectReferenceItemSpec metadata. Missing or conflicting provenance
 produces an empty row, representing unknown coverage. A private, already-built
@@ -45,7 +50,7 @@ pending the next exclusive Cosmos slot.
 
 CLI export requires versioned ownership, consistent source outputs, unique
 owners, complete edge rows, selected images and matching edge/source owners.
-An unrepresented edge without a proven image refuses export. After metadata
+An included edge without a proven image refuses export. After metadata
 import, every external selected path and identity must have an external
 selected binding and a byte witness; duplicate or missing coverage refuses
 preparation. No settings are emitted for that failed generation, and prior
@@ -56,7 +61,11 @@ The normal preparation tests cover legacy manifests, ownership mismatch,
 missing images, foreign export selection, omitted edge fields/rows, spoofed
 projects/images, empty edges, duplicate rows/owners, foreign images falsely
 claimed as source, and positive inventories with absent/incorrect selected
-coverage. Eleven tests pass, including the mutation tables. The native worker
+coverage. Twelve tests pass, including missing/null relevance, false-with-image
+and build-only controls. The nine evaluated private relevance cases now all
+pass in `project-reference-relevance-after/report.json`; the preserved baseline
+has eight failures. DLL/PDB hashes are unchanged, and no source compilation or
+restore was used. The native worker
 owns the First.Tag / later Foreign.Tag precedence regression and native schema
 consumption; those results are not claimed here.
 

@@ -45,13 +45,16 @@ def main():
         record('project-edge-provenance-complete:'+project['path'],
                len(edges) == len(project['references'])
                and {edge['projectPath'] for edge in edges} == set(project['references'])
-               and all(set(edge['assemblyPaths']) <= effective for edge in edges))
+               and all(set(edge['assemblyPaths']) <= effective
+                       and ((edge.get('referenceOutputAssembly') is True and bool(edge['assemblyPaths']))
+                            or (edge.get('referenceOutputAssembly') is False and not edge['assemblyPaths'])) for edge in edges))
         for reference in project['references']:
             if Path(reference).suffix == '.csproj':
                 matching = [edge for edge in edges if edge['projectPath'] == reference]
                 record('foreign-edge-has-selected-image:'+reference+':'+project['path'],
-                       len(matching) == 1 and bool(matching[0]['assemblyPaths'])
-                       and all(p in selected_paths for p in matching[0]['assemblyPaths']))
+                       len(matching) == 1 and ((matching[0].get('referenceOutputAssembly') is False and not matching[0]['assemblyPaths'])
+                       or (matching[0].get('referenceOutputAssembly') is True and bool(matching[0]['assemblyPaths'])
+                       and all(p in selected_paths for p in matching[0]['assemblyPaths']))))
     for path in foreign:
         bindings = [b for p in model['projects'] for b in p['referenceBindings'] if b['path'] == path]
         record('foreign-reference-is-external:'+path, all(b['isWorkspace'] is False for b in bindings)

@@ -79,12 +79,13 @@ function representedAssemblies(model) {
       throw new Error('Project reference image provenance is missing or inconsistent; reevaluate before exporting metadata.');
     }
     for (const row of rows) {
+      if (row.referenceOutputAssembly === false && row.assemblyPaths.length === 0) continue;
+      if (row.referenceOutputAssembly !== true || row.assemblyPaths.length === 0) {
+        throw new Error(`Unknown metadata coverage for project reference: ${row.projectPath}; compiler relevance and selected images must agree.`);
+      }
       const source = projects.get(row.projectPath);
       if (row.assemblyPaths.some(file => source ? !source.sourceAssemblyPaths.includes(file) : owned.has(file))) {
         throw new Error('Project reference image ownership conflicts with its evaluated source owner; reevaluate before exporting metadata.');
-      }
-      if (!source && row.assemblyPaths.length === 0) {
-        throw new Error(`Unknown metadata coverage for unrepresented project reference: ${row.projectPath}; no selected image was proven.`);
       }
     }
   }
