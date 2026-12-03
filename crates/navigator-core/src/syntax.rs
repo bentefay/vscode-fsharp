@@ -466,6 +466,11 @@ pub struct ParsedFile {
     pub partial_pattern_definitions: Vec<usize>,
     #[serde(default)]
     pub partial_pattern_heads: Vec<usize>,
+    /// Qualified constructor heads in complete patterns, including alternatives.
+    /// These support definition identity only, not payload/binder agreement or
+    /// completeness of an exported case's reference domain.
+    #[serde(default)]
+    pub qualified_pattern_heads: Vec<usize>,
     #[serde(default)]
     pub partial_pattern_barriers: Vec<usize>,
     #[serde(default)]
@@ -974,6 +979,7 @@ pub fn parse(src: &str) -> ParsedFile {
     ParsedFile {
         partial_pattern_definitions: Vec::new(),
         partial_pattern_heads: Vec::new(),
+        qualified_pattern_heads: Vec::new(),
         partial_pattern_barriers: Vec::new(),
         partial_pattern_proofs_complete: false,
         operator_uses: Vec::new(),

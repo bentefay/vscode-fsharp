@@ -1575,7 +1575,132 @@ impl Workspace {
         Ok(Some(open.offset))
     }
 
-    // A typed scrutinee identifies the DU independently of the pattern spelling.
+    // A single-component type qualifier can establish a pattern's case without
+    // inferring its scrutinee or payload. Only direct lexical type declarations
+    // in closed source modules qualify; namespace contributions and imported,
+    // aliased or module prefixes still need their full proof.
+    fn locally_qualified_pattern_case(
+        &mut self,
+        path: &str,
+        parsed: &ParsedFile,
+        constructor: usize,
+        qualifier: &str,
+    ) -> Result<Option<crate::syntax::PatternDeclaration>> {
+        if qualifier.contains('.') || !parsed.qualified_pattern_heads.contains(&constructor) {
+            return Ok(None);
+        }
+        let usage = &parsed.tokens[constructor];
+        let offset = usage.start;
+        // Shared binder identity is irrelevant to a syntactically certified,
+        // explicitly qualified case head. Keep every other uncertainty, and
+        // never reuse this exception for the alternative's payload or uses.
+        let alternative_binders = |u: &crate::syntax::UncertainSpan| {
+            u.reason == "Alternative patterns require a shared binding identity"
+                && u.start <= offset
+                && usage.end <= u.end
+        };
+        if parsed.uncertain.iter().any(|u| {
+            u.start <= offset
+                && offset < u.end
+                && u.name.as_deref().is_none_or(|n| n == usage.text)
+                && !alternative_binders(u)
+        }) {
+            return Ok(None);
+        }
+        let choices = Self::module_choices(parsed, constructor, qualifier, true);
+        let Some(owner) = choices.iter().find_map(|choice| {
+            parsed
+                .nominal_declarations
+                .iter()
+                .filter(|d| d.name == *choice && d.start < offset && offset < d.scope_end)
+                .max_by_key(|d| d.start)
+        }) else {
+            return Ok(None);
+        };
+        let owner_scope = parsed.module_at(owner.token).unwrap_or("");
+        if !parsed.modules.iter().any(|m| {
+            m.kind == crate::syntax::ScopeKind::Module
+                && m.name == owner_scope
+                && m.start <= owner.start
+                && owner.start < m.end
+                && offset < m.end
+        }) {
+            return Ok(None);
+        }
+        let prefixes = choices
+            .iter()
+            .take_while(|choice| *choice != &owner.name)
+            .chain(std::iter::once(&owner.name));
+        if owner.generic_arity != 0
+            || !nominal_declaration_supported(parsed, owner.token)
+            || parsed.type_aliases.iter().any(|a| a.token == owner.token)
+            || !self.nominal_accessible(
+                path,
+                parsed,
+                owner.token,
+                &owner.accessibility,
+                path,
+                parsed,
+                constructor,
+            )
+            || parsed
+                .aliases
+                .iter()
+                .any(|a| a.name == qualifier && a.offset < offset && offset < a.scope_end)
+            || prefixes.into_iter().any(|choice| {
+                parsed
+                    .modules
+                    .iter()
+                    .any(|m| m.name == *choice && m.start < offset)
+            })
+            || parsed
+                .declarations
+                .iter()
+                .chain(&parsed.potential_bindings)
+                .any(|d| d.name == qualifier && d.visible_start <= offset && offset < d.scope_end)
+            || self
+                .effective_imports_since(path, parsed, constructor, owner.start)?
+                .iter()
+                .any(|o| owner.start < o.offset && o.offset < offset && offset < o.scope_end)
+            || parsed.uncertain.iter().any(|u| {
+                u.start < offset
+                    && owner.start < u.end
+                    && u.name.as_deref().is_none_or(|n| n == qualifier)
+                    && uncertainty_can_bind_name(u, path, path, offset, qualifier)
+                    && !alternative_binders(u)
+            })
+        {
+            return Ok(None);
+        }
+        let cases = parsed
+            .pattern_declarations
+            .iter()
+            .filter(|d| {
+                d.kind == "union-case"
+                    && d.type_owner.as_deref() == Some(owner.name.as_str())
+                    && d.scope_start == owner.start
+                    && d.name == parsed.tokens[constructor].text
+                    && offset < d.scope_end
+            })
+            .collect::<Vec<_>>();
+        let [case] = cases.as_slice() else {
+            return Ok(None);
+        };
+        if !self.nominal_accessible(
+            path,
+            parsed,
+            case.token,
+            &case.accessibility,
+            path,
+            parsed,
+            constructor,
+        ) {
+            return Ok(None);
+        }
+        Ok(Some((*case).clone()))
+    }
+
+    // A typed scrutinee or explicit local qualifier identifies the DU.
     // Admit a directly visible case or one from a captured local module open;
     // the annotation alone cannot rule out a later case/active pattern binding.
     fn locally_constrained_pattern_case(
@@ -1585,11 +1710,11 @@ impl Workspace {
         constructor: usize,
         depth: usize,
     ) -> Result<Option<crate::syntax::PatternDeclaration>> {
-        if !self.proof_step(depth)
-            || parsed.qualifier(constructor).is_some()
-            || project::has_signature(path, &self.query_domain)
-        {
+        if !self.proof_step(depth) || project::has_signature(path, &self.query_domain) {
             return Ok(None);
+        }
+        if let Some(qualifier) = parsed.qualifier(constructor) {
+            return self.locally_qualified_pattern_case(path, parsed, constructor, &qualifier);
         }
         let Some(pattern) = parsed
             .pattern_bindings
@@ -6331,6 +6456,197 @@ mod tests {
             );
         }
         assert_eq!(ws.index.counters.helper_starts, 0);
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn nominal_local_qualified_case_definition_does_not_require_payload_type() {
+        let source="module Consumer\nopen External\nmodule Types =\n    [<RequireQualifiedAccess>]\n    type State = | Joined of Missing\n    module Reader =\n        let read value =\n            match value with\n            | State.Joined item -> item\n";
+        let (path, mut ws) = workspace(source);
+        certify_type_names(&path, &mut ws, json!({}));
+        partial_provider_inventory(&path, &mut ws);
+        for phase in 0..3 {
+            let shift = usize::from(phase == 1);
+            if phase == 1 {
+                ws.dispatch("document/change",&json!({"path":path.join("Main.fs"),"version":1,"text":format!("// dirty\n{source}")})).unwrap();
+            }
+            if phase == 2 {
+                drop(ws);
+                ws = Workspace::open(&json!({"root":path})).unwrap();
+                certify_type_names(&path, &mut ws, json!({}));
+                partial_provider_inventory(&path, &mut ws);
+            }
+            let answer = query(&mut ws, &path, "navigation/definition", 8 + shift, 20);
+            assert_eq!(answer["completeness"], "exact", "{phase}: {answer}");
+            assert_eq!(
+                answer["locations"],
+                json!([{"uri":project::uri(path.join("Main.fs").to_str().unwrap()),"range":{"start":{"line":4+shift,"character":19},"end":{"line":4+shift,"character":25}}}])
+            );
+            let refs = query(&mut ws, &path, "navigation/references", 8 + shift, 20);
+            assert_ne!(
+                refs["completeness"], "exact",
+                "Case definition is not public reference closure: {refs}"
+            );
+        }
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn nominal_qualified_alternative_case_heads_are_independent_of_payload_bindings() {
+        let source="module Consumer\nopen External\nmodule Types =\n    [<RequireQualifiedAccess>]\n    type State = | Joined of Missing | Left of Missing\n    module Reader =\n        let read value =\n            match value with\n            | State.Joined item\n            | State.Left item -> item\n";
+        let (path, mut ws) = workspace(source);
+        certify_type_names(&path, &mut ws, json!({}));
+        partial_provider_inventory(&path, &mut ws);
+        for (line, start, end) in [(8, 19, 25), (9, 39, 43)] {
+            let answer = query(&mut ws, &path, "navigation/definition", line, 20);
+            assert_eq!(answer["completeness"], "exact", "{answer}");
+            assert_eq!(
+                answer["locations"],
+                json!([{"uri":project::uri(path.join("Main.fs").to_str().unwrap()),"range":{"start":{"line":4,"character":start},"end":{"line":4,"character":end}}}])
+            );
+            let refs = query(&mut ws, &path, "navigation/references", line, 20);
+            assert_ne!(refs["completeness"], "exact", "{refs}");
+        }
+        let known = source
+            .replace(
+                "    [<RequireQualifiedAccess>]",
+                "    type Payload = { Value:int }\n    [<RequireQualifiedAccess>]",
+            )
+            .replace("of Missing", "of Payload")
+            .replace("-> item\n", "-> item.Value\n");
+        ws.dispatch(
+            "document/change",
+            &json!({"path":path.join("Main.fs"),"version":1,"text":known}),
+        )
+        .unwrap();
+        let field = query(&mut ws, &path, "navigation/definition", 10, 38);
+        assert_ne!(
+            field["completeness"], "exact",
+            "Case heads do not establish the alternative binder agreement: {field}"
+        );
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn nominal_qualified_case_namespace_owner_keeps_import_uncertainty() {
+        let source="namespace Consumer\ntype State = | Joined of Missing\ntype Reader =\n    static member Read value =\n        match value with\n        | State.Joined item -> item\n";
+        let (path, mut ws) = workspace(source);
+        certify_type_names(&path, &mut ws, json!({}));
+        partial_provider_inventory(&path, &mut ws);
+        let answer = query(&mut ws, &path, "navigation/definition", 5, 16);
+        assert_ne!(
+            answer["completeness"], "exact",
+            "The local-only qualifier envelope must not close a contributing namespace: {answer}"
+        );
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn nominal_local_qualified_case_keeps_order_and_prefix_competition() {
+        let prefix="module Consumer\nopen External\nmodule Types =\n    type State = | Joined of Missing\n";
+        let read="        let read value =\n            match value with\n            | State.Joined item -> item\n";
+        let (path, mut ws) = workspace(&format!("{prefix}    module Reader =\n{read}"));
+        certify_type_names(&path, &mut ws, json!({}));
+        partial_provider_inventory(&path, &mut ws);
+        for (version, (outer, inner, expected)) in [
+            ("", "", true),
+            (
+                "",
+                "        module Sibling =\n            open External\n",
+                true,
+            ),
+            ("    open External\n", "", false),
+            ("    module State = Other\n", "", false),
+            ("    module State =\n        let Joined x = x\n", "", false),
+            ("    let State = 0\n", "", false),
+            (
+                "    [<AutoOpen>]\n    module Later =\n        let marker = 0\n",
+                "",
+                false,
+            ),
+            (
+                "",
+                "        module State =\n            let Joined x = x\n",
+                false,
+            ),
+            ("", "        type State<'a> = | Other of 'a\n", false),
+            ("", "        type State = | Other\n", false),
+            ("", "        let State = 0\n", false),
+            ("", "        open External\n", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let source = format!("{prefix}{outer}    module Reader =\n{inner}{read}");
+            ws.dispatch(
+                "document/change",
+                &json!({"path":path.join("Main.fs"),"version":version+1,"text":source}),
+            )
+            .unwrap();
+            let answer = query(
+                &mut ws,
+                &path,
+                "navigation/definition",
+                source.lines().count() - 1,
+                20,
+            );
+            if expected {
+                assert_eq!(answer["completeness"], "exact", "{source}: {answer}");
+                assert_eq!(
+                    answer["locations"],
+                    json!([{"uri":project::uri(path.join("Main.fs").to_str().unwrap()),"range":{"start":{"line":3,"character":19},"end":{"line":3,"character":25}}}])
+                );
+            } else {
+                assert_ne!(answer["completeness"], "exact", "{source}: {answer}");
+                assert!(answer["locations"].as_array().unwrap().is_empty());
+            }
+        }
+        for (version, pattern) in ["State.Joined (item"].into_iter().enumerate() {
+            let source = format!(
+                "{prefix}    module Reader =\n{}",
+                read.replace("State.Joined item", pattern)
+            );
+            ws.dispatch(
+                "document/change",
+                &json!({"path":path.join("Main.fs"),"version":version+30,"text":source}),
+            )
+            .unwrap();
+            let answer = query(
+                &mut ws,
+                &path,
+                "navigation/definition",
+                source.lines().count() - 1,
+                20,
+            );
+            assert_ne!(answer["completeness"], "exact", "{source}: {answer}");
+        }
+        let rebound=format!("{prefix}    module Reader =\n        type State = | Before | Joined of Missing\n{read}");
+        fs::write(path.join("Main.fs"), &rebound).unwrap();
+        ws.dispatch(
+            "document/change",
+            &json!({"path":path.join("Main.fs"),"version":40,"text":rebound}),
+        )
+        .unwrap();
+        for restart in [false, true] {
+            if restart {
+                drop(ws);
+                ws = Workspace::open(&json!({"root":path})).unwrap();
+                certify_type_names(&path, &mut ws, json!({}));
+                partial_provider_inventory(&path, &mut ws);
+            }
+            let answer = query(
+                &mut ws,
+                &path,
+                "navigation/definition",
+                rebound.lines().count() - 1,
+                20,
+            );
+            assert_eq!(answer["completeness"], "exact", "{answer}");
+            assert_eq!(
+                answer["locations"],
+                json!([{"uri":project::uri(path.join("Main.fs").to_str().unwrap()),"range":{"start":{"line":5,"character":32},"end":{"line":5,"character":38}}}])
+            );
+        }
         drop(ws);
         fs::remove_dir_all(path).unwrap();
     }

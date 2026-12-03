@@ -570,6 +570,7 @@ fn parse_impl_with_projection(
     let parsed = ParsedFile {
         partial_pattern_definitions: Vec::new(),
         partial_pattern_heads: Vec::new(),
+        qualified_pattern_heads: Vec::new(),
         partial_pattern_barriers,
         partial_pattern_proofs_complete,
         operator_uses,
@@ -812,6 +813,7 @@ fn unavailable(source: &str, reason: &str) -> ParsedFile {
         lexical_operators: Vec::new(),
         partial_pattern_definitions: Vec::new(),
         partial_pattern_heads: Vec::new(),
+        qualified_pattern_heads: Vec::new(),
         partial_pattern_barriers: Vec::new(),
         partial_pattern_proofs_complete: false,
         operator_uses: Vec::new(),
@@ -4122,6 +4124,30 @@ impl Extractor<'_> {
         // pattern. Such a rule cannot certify either case or payload identity.
         if node.has_error() {
             return;
+        }
+        // Case heads in alternatives retain their explicit qualifier even
+        // when no single payload-binder identity can be extracted. Traversal
+        // uses the existing extraction work budget and a bounded fact set.
+        if let Some(pattern) = node.child_by_field_name("pattern") {
+            let mut pending = vec![pattern];
+            while let Some(part) = pending.pop() {
+                if self.parsed.qualified_pattern_heads.len() >= 2048 {
+                    break;
+                }
+                if part.kind() == "identifier_pattern" {
+                    if let Some(head) = method_children(part)
+                        .first()
+                        .and_then(|n| self.simple_value_token(*n))
+                        .filter(|t| self.parsed.qualifier(*t).is_some())
+                    {
+                        self.parsed.qualified_pattern_heads.push(head);
+                    }
+                    // Nested payload patterns need their own binder proof;
+                    // this definition-only envelope does not traverse them.
+                    continue;
+                }
+                pending.extend(children(part));
+            }
         }
         let Some(pattern) = node
             .child_by_field_name("pattern")
