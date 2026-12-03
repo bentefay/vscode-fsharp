@@ -5526,6 +5526,68 @@ mod tests {
         fs::remove_dir_all(path).unwrap();
     }
     #[test]
+    fn document_nominal_import_precedence_owner_and_signature_visibility() {
+        let source = "module Consumer\nopen First\nopen Second\nlet latest (x: Tag) = x\nlet first (x: global.First.Tag) = x\nlet second (x: global.Second.Tag) = x\n";
+        let (path, mut ws) = workspace(source);
+        let first = path.join("First.fs");
+        let second = path.join("Second.fs");
+        fs::write(&first, "module First\ntype Tag = Tag of int\n").unwrap();
+        fs::write(&second, "module Second\ntype Tag = Tag of int\n").unwrap();
+        let project = path.join("Main.fsproj");
+        fs::write(
+            &project,
+            fs::read_to_string(&project).unwrap().replace(
+                "<Compile Include=",
+                "<Compile Include=\"First.fs\"/><Compile Include=\"Second.fs\"/><Compile Include=",
+            ),
+        )
+        .unwrap();
+        certify_type_names(&path, &mut ws, json!({}));
+        for (line, character, target) in [(3, 15, &second), (4, 27, &first), (5, 29, &second)] {
+            assert_eq!(
+                &source.lines().nth(line).unwrap()[character..character + 3],
+                "Tag"
+            );
+            let answer = query(&mut ws, &path, "navigation/definition", line, character);
+            assert_eq!(answer["completeness"], "exact", "{answer}");
+            assert_eq!(
+                answer["locations"],
+                json!([{"uri":project::uri(target.to_str().unwrap()),"range":{"start":{"line":1,"character":5},"end":{"line":1,"character":8}}}])
+            );
+        }
+        ws.dispatch("document/open", &json!({"path":second,"version":1,"text":"module Second\ntype Tag = Tag of int\ntype Tag = Tag of string\n"})).unwrap();
+        let ambiguous = query(&mut ws, &path, "navigation/definition", 3, 15);
+        assert_ne!(ambiguous["completeness"], "exact", "{ambiguous}");
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+
+        let (path, mut ws) =
+            workspace("module Consumer\nlet hidden (x: global.First.Hidden) = x\n");
+        fs::write(
+            path.join("First.fs"),
+            "module First\ntype Hidden = Hidden of int\nlet visible = 1\n",
+        )
+        .unwrap();
+        fs::write(path.join("First.fsi"), "module First\nval visible: int\n").unwrap();
+        let project = path.join("Main.fsproj");
+        fs::write(
+            &project,
+            fs::read_to_string(&project).unwrap().replace(
+                "<Compile Include=",
+                "<Compile Include=\"First.fsi\"/><Compile Include=\"First.fs\"/><Compile Include=",
+            ),
+        )
+        .unwrap();
+        certify_type_names(&path, &mut ws, json!({}));
+        let hidden = query(&mut ws, &path, "navigation/definition", 1, 28);
+        assert_ne!(
+            hidden["completeness"], "exact",
+            "An implementation declaration omitted from its signature is not exported: {hidden}"
+        );
+        drop(ws);
+        fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
     fn document_nominal_heads_preserve_arity_accessibility_and_compile_order() {
         let source = "module Consumer\nlet hidden (x: global.Imported.HiddenHead) = x\nlet wrongArity (x: global.Imported.GenericHead) = x\nlet tooEarly (x: global.Later.LaterHead) = x\n";
         let (path, mut ws) = workspace(source);
