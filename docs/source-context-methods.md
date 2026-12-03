@@ -33,6 +33,11 @@ Legacy evaluated project edges also remain unknown: they cannot bypass the
 compiler-edge requirement merely by omitting the ownership version. The linked
 source fixture records both owners' selected outputs and preserves ambiguity
 when both compiler-relevant instances are reachable.
+Dependency reachability establishes output ownership, not lexical visibility.
+The caller's own effective compiler reference vector filters that graph: if A
+selects B and B selects C, C is visible to A only when A also selects C's image.
+A query in B uses B's own vector. The transitive-edge regression preserves the
+wrong C target, the root-selected positive and dirty/restart checks separately.
 
 The indexed method path distinguishes a bound receiver value from a static type
 qualifier. A bound value cannot fall through to a same-spelled type. Instance

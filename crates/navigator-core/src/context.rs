@@ -281,10 +281,42 @@ impl Model {
         true
     }
 
-    /// Source ownership follows the F# graph emitted by Evaluation.workspace.
-    /// Foreign project edges remain metadata/reference inputs; ignoring them
-    /// here never certifies absence of their namespace or member exports.
+    /// Dependency provenance proves who owns selected images, but does not
+    /// widen a caller's lexical domain. Transitive owners are visible only
+    /// when the caller's own effective compiler references select their image.
     pub(crate) fn source_project_closure(&self, root: &str) -> Option<Vec<&Project>> {
+        let owners = self.source_dependency_graph(root)?;
+        if self.assembly_ownership_version != Some(1) {
+            return Some(owners);
+        }
+        let caller = owners.iter().find(|p| p.path == root)?;
+        let directory = std::path::Path::new(root).parent()?;
+        let selected = caller
+            .compiler_args
+            .iter()
+            .filter_map(|arg| {
+                arg.strip_prefix("-r:")
+                    .or_else(|| arg.strip_prefix("--reference:"))
+            })
+            .map(|p| crate::project::normalize(directory.join(p.trim_matches('"'))))
+            .collect::<HashSet<_>>();
+        Some(
+            owners
+                .into_iter()
+                .filter(|owner| {
+                    owner.path == root
+                        || owner
+                            .source_assembly_paths
+                            .iter()
+                            .any(|image| selected.contains(image))
+                })
+                .collect(),
+        )
+    }
+
+    /// Build/evaluation graph traversal is kept private so a dependency's
+    /// reference vector cannot accidentally become the caller's import scope.
+    fn source_dependency_graph(&self, root: &str) -> Option<Vec<&Project>> {
         let mut pending = vec![root.to_owned()];
         let mut seen = HashSet::new();
         let mut result = Vec::new();

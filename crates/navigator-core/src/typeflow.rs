@@ -5980,6 +5980,127 @@ mod tests {
     }
 
     #[test]
+    fn document_metadata_project_edges_transitive_owner_needs_callers_selected_image() {
+        for root_selects_c in [false, true] {
+            let source = "module Consumer\nlet read (value:global.Imported.Tag) = value\n";
+            let (path, mut ws) = workspace(source);
+            let target = path.join("C.fs");
+            fs::write(&target, "module Imported\ntype Tag = Tag of int\n").unwrap();
+            fs::write(
+                path.join("B.fs"),
+                "module B\nlet read (value:global.Imported.Tag) = value\n",
+            )
+            .unwrap();
+            fs::write(
+                path.join("C.fsproj"),
+                "<Project><ItemGroup><Compile Include=\"C.fs\"/></ItemGroup></Project>",
+            )
+            .unwrap();
+            fs::write(path.join("B.fsproj"), "<Project><ItemGroup><ProjectReference Include=\"C.fsproj\"/><Compile Include=\"B.fs\"/></ItemGroup></Project>").unwrap();
+            fs::write(path.join("Main.fsproj"), "<Project><ItemGroup><ProjectReference Include=\"B.fsproj\"/><Compile Include=\"Main.fs\"/></ItemGroup></Project>").unwrap();
+            let names = if root_selects_c {
+                json!({})
+            } else {
+                json!({"Tag":[{"sourceFullName":"Imported.Tag","genericArity":0,"identity":{"fullName":"Imported.Tag","assemblyPath":path.join("Certificate.dll"),"assemblyName":"Certificate"},"isNominal":true}]})
+            };
+            certify_type_names(&path, &mut ws, names);
+            ws.model.assembly_ownership_version = Some(1);
+            for project in &mut ws.model.projects {
+                project.source_assembly_paths = vec![std::path::Path::new(&project.path)
+                    .with_extension("dll")
+                    .to_string_lossy()
+                    .into_owned()];
+                for reference in &project.references {
+                    let image = std::path::Path::new(reference)
+                        .with_extension("dll")
+                        .to_string_lossy()
+                        .into_owned();
+                    project
+                        .reference_bindings
+                        .push(json!({"path":image,"isWorkspace":true}));
+                    project.workspace_assembly_references.push(image.clone());
+                    project
+                        .project_reference_bindings
+                        .push(project::ProjectReferenceBinding {
+                            project_path: reference.clone(),
+                            assembly_paths: vec![image],
+                            reference_output_assembly: Some(true),
+                        });
+                }
+                if root_selects_c && project.path.ends_with("/Main.fsproj") {
+                    let image = path.join("C.dll").to_string_lossy().into_owned();
+                    project
+                        .reference_bindings
+                        .push(json!({"path":image,"isWorkspace":true}));
+                    project.workspace_assembly_references.push(image);
+                }
+                project.assembly_references = project
+                    .reference_bindings
+                    .iter()
+                    .map(|b| b["path"].as_str().unwrap().to_owned())
+                    .collect();
+                project.compiler_args = project
+                    .assembly_references
+                    .iter()
+                    .map(|p| format!("-r:{p}"))
+                    .collect();
+            }
+            let expected = json!([{"uri":project::uri(target.to_str().unwrap()),"range":{"start":{"line":1,"character":5},"end":{"line":1,"character":8}}}]);
+            let environment = ws.builtin_path.clone();
+            ws.refresh_context().unwrap();
+            ws.refresh_snapshot().unwrap();
+            for state in ["clean", "dirty", "restart"] {
+                if state == "dirty" {
+                    ws.dispatch("document/open", &json!({"path":path.join("Main.fs"),"text":format!("// current\n{source}"),"version":2})).unwrap();
+                }
+                if state == "restart" {
+                    let model = ws.model.clone();
+                    drop(ws);
+                    ws = Workspace::open(&json!({"root":path})).unwrap();
+                    ws.ensure_model().unwrap();
+                    ws.model = model;
+                    ws.builtin_path = environment.clone();
+                    ws.refresh_context().unwrap();
+                    ws.refresh_snapshot().unwrap();
+                }
+                let line = if state == "dirty" { 2 } else { 1 };
+                let answer = query(&mut ws, &path, "navigation/definition", line, 33);
+                if root_selects_c {
+                    assert_eq!(answer["completeness"], "exact", "{state}: {answer}");
+                    assert_eq!(answer["locations"], expected);
+                    let owner_answer = ws
+                        .dispatch(
+                            "navigation/definition",
+                            &json!({"path":path.join("B.fs"),"line":1,"character":33}),
+                        )
+                        .unwrap();
+                    assert_eq!(owner_answer["completeness"], "exact", "{owner_answer}");
+                    assert_eq!(owner_answer["locations"], expected);
+                } else {
+                    assert!(
+                        !(answer["completeness"] == "exact" && answer["locations"] == expected),
+                        "B references C, but caller does not select C.dll ({state}): {answer}"
+                    );
+                }
+                if state == "dirty" {
+                    assert!(ws.dispatch("navigation/definition", &json!({"path":path.join("Main.fs"),"line":line,"character":33,"documentVersion":1})).is_err());
+                }
+            }
+            assert!(
+                ws.model
+                    .source_instance_project(
+                        target.to_str().unwrap(),
+                        Some(path.join("B.fsproj").to_str().unwrap())
+                    )
+                    .is_some(),
+                "B's own compiler context includes C"
+            );
+            drop(ws);
+            fs::remove_dir_all(path).unwrap();
+        }
+    }
+
+    #[test]
     fn document_linked_nominal_owner_requires_a_selected_project_instance() {
         for owners in [vec!["A"], vec!["B"], vec!["A", "B"]] {
             let (path, mut ws) =
