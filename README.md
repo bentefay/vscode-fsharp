@@ -30,6 +30,15 @@ Routine indexing and incomplete navigation use quiet status feedback; genuine
 engine failures retain actionable error notifications. Proven empty scopes clear
 the incomplete status and its actions.
 
+For type spellings without a proven definition, the chooser can also offer
+**Installed package documentation** from locally restored NuGet dependencies.
+This reads nearby `obj/project.assets.json` and bounded XML documentation files;
+it runs no restore, project code or compiler. The selected entry opens the SDK's
+XML documentation. These entries remain unverified choices, including across
+target frameworks, and never become confirmed definitions or complete references.
+Missing, oversized or stale restore/documentation inputs can leave this search
+incomplete. This does not provide decompiled implementation navigation.
+
 The Solution view preserves F# compile order. Library-only hover requires an
 explicitly supplied verified documentation catalog; no catalog is built implicitly.
 Restricted Mode does not start the backend. Keep Ionide out of an evaluation

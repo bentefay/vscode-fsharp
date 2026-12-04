@@ -77,6 +77,9 @@ impl UseEvidence {
     pub fn physical_conditional(&self) -> bool {
         self.physical_conditional
     }
+    pub fn type_spelling(&self) -> bool {
+        self.type_position || self.alias_rhs
+    }
 
     /// A bounded path-priority hint only. An annotation/qualifier spelling can
     /// select useful source files before the candidate path cap, never exactness.

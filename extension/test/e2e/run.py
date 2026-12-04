@@ -43,7 +43,8 @@ def main():
     source_root = Path(os.environ['FSHARP_E2E_SOURCE_ROOT']).resolve() if os.environ.get('FSHARP_E2E_SOURCE_ROOT') else None
     if source_root:
         assert source_root.is_dir() and len(manifest['fixtures']) == 1
-        assert not any(c.get('edit') or c.get('operation') in ('referenceFreshness', 'definitionFreshness') for c in manifest['cases']), 'Original workspace sources are read-only'
+        allow_unsaved = os.environ.get('FSHARP_E2E_ALLOW_UNSAVED_SOURCE') == '1'
+        assert not any(c.get('operation') in ('referenceFreshness', 'definitionFreshness') or c.get('edit') and not allow_unsaved for c in manifest['cases']), 'Original workspace edits require explicit unsaved-only opt-in'
         assert not any(f.get('externalAsset') for f in manifest['fixtures'])
     external = [f for f in manifest['fixtures'] if f.get('externalAsset')]
     descriptor_path = Path(os.environ['FSHARP_E2E_PREPARED_DESCRIPTOR']).resolve() if external and os.environ.get('FSHARP_E2E_PREPARED_DESCRIPTOR') else None
@@ -79,6 +80,10 @@ def main():
             assert case['expectedFailure'].get('reason') and case['expectedFailure'].get('issue') and case['expectedFailure'].get('match'), 'Expected failures require a scoped reason and error match'
     output.mkdir(parents=True, exist_ok=False)
     inputs = [code, vsix, manifest_path, HERE/'run.py', HERE/'prepareContext.py', HERE/'host.cjs', HERE/'renderer.cjs', HERE/'referenceUi.cjs', HERE/'referenceFreshness.cjs', HERE/'hoverUi.cjs', HERE/'treeUi.cjs', HERE/'definitionFreshness.cjs']
+    for witness in manifest.get('externalInputs', []):
+        file = Path(witness['path'])
+        assert file.is_absolute() and file.is_file() and digest(file) == witness['sha256'], 'Authored external input changed'
+        inputs.append(file)
     if descriptor_path: inputs.append(descriptor_path)
     if preparation_spec: inputs.append(preparation_spec)
     hashes = {str(p): digest(p) for p in inputs}

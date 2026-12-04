@@ -139,6 +139,7 @@ class DefinitionCandidates implements vscode.Disposable {
       'type-position-and-declaration': 'Type declaration in a type position',
       'alias-rhs-declaration-shape': 'Matching alias target shape',
       'qualifier-spelling': 'Matching qualifier', 'enclosing-lexical-scope': 'Enclosing scope',
+      'dependency-documentation': 'Installed package documentation; project binding and implementation unverified',
     };
     const ordered = [...this.items, ...this.allItems.filter(item => !this.items.includes(item))];
     picker.items = ordered.map(target => ({ target,

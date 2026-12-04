@@ -6,6 +6,7 @@ pub mod context;
 mod declaration_envelope;
 pub mod decompiler;
 mod demand_observation;
+mod dependency_documents;
 mod document_budget;
 mod document_navigation;
 mod foreground;
@@ -148,6 +149,7 @@ pub struct Workspace {
     instance_contexts: HashMap<String, Option<context::SourceContext>>,
     query_domain: HashSet<String>,
     request_source_candidates: Option<(Vec<Value>, bool, candidate_ranking::Ranking)>,
+    request_dependency_documents: Option<dependency_documents::Matches>,
     request_definition_can_progress: bool,
     builtin_path: Option<String>,
     builtin_environment: Option<builtins::Environment>,
@@ -270,6 +272,7 @@ impl Workspace {
             instance_contexts: HashMap::new(),
             query_domain: HashSet::new(),
             request_source_candidates: None,
+            request_dependency_documents: None,
             request_definition_can_progress: false,
             builtin_path: p
                 .get("builtinEnvironmentPath")
@@ -1443,6 +1446,7 @@ impl Workspace {
             "navigation/documentDefinition" => self.document_definition(p),
             "navigation/possibleReferences" => self.possible_references(p),
             "navigation/definition" | "navigation/references" | "navigation/hover" => {
+                self.request_dependency_documents = None;
                 if self.mode != Mode::Indexed {
                     return self.navigation(method, p);
                 }
@@ -1510,6 +1514,8 @@ impl Workspace {
                     let version = self.overlays.get(&path_param(p)?).map(|o| o.version);
                     unavailable["version"] = json!(version);
                     unavailable["documentVersion"] = json!(version);
+                    unavailable["snapshotId"] = json!(self.snapshot);
+                    unavailable["snapshot"] = json!(self.epoch);
                     self.attach_indexing_hint(method, &mut unavailable);
                     Ok(unavailable)
                 } else {
@@ -2017,6 +2023,40 @@ impl Workspace {
             result["candidateKind"] = json!("same-source-declarations");
             result["candidateCompleteness"] = json!("incomplete");
         }
+        self.attach_dependency_documents(result);
+    }
+    fn attach_dependency_documents(&mut self, result: &mut Value) {
+        let Some(documents) = self.request_dependency_documents.take() else {
+            return;
+        };
+        result["dependencyDocumentation"] = json!({"filesRead":documents.files,"bytesRead":documents.bytes,"truncated":documents.truncated});
+        if documents.locations.is_empty() {
+            return;
+        }
+        if !result["candidates"].is_array() {
+            result["candidates"] = json!([]);
+        }
+        if !result["candidateEvidence"].is_array() {
+            result["candidateEvidence"] = json!([]);
+        }
+        for location in documents.locations {
+            if !result["candidates"].as_array().unwrap().contains(&location) {
+                result["candidates"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(location.clone());
+            }
+            result["candidateEvidence"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"location":location,"evidence":["dependency-documentation"]}));
+        }
+        result["candidateKind"] = json!("same-name-declarations-and-documentation");
+        result["candidateCompleteness"] = json!("incomplete");
+        if documents.truncated {
+            result["candidateTruncated"] = json!(true);
+            result["candidateTruncationReason"] = json!("Dependency documentation search reached an input limit; source and documentation matches may be incomplete");
+        }
     }
     /// Recover physical query spelling and candidate-only origin facts after an
     /// unknown conditional. These facts never enter context or proof caches.
@@ -2126,6 +2166,15 @@ impl Workspace {
         name: &str,
         hint: &candidate_ranking::UseEvidence,
     ) -> Result<()> {
+        // This spelling-only search has its own read bounds and needs no project
+        // membership proof. Retain it even if discovery/global work is refused.
+        if hint.type_spelling() && self.request_dependency_documents.is_none() {
+            self.request_dependency_documents = Some(dependency_documents::find(
+                Path::new(&self.root),
+                Path::new(path),
+                name,
+            )?);
+        }
         let mut ranking = candidate_ranking::Ranking::default();
         let mut seen = HashSet::new();
         let mut locations = Vec::new();
@@ -2592,7 +2641,9 @@ impl Workspace {
         if self.mode == Mode::Indexed
             && self.evaluated_model_path.is_none()
             && !self.model_loaded
-            && matches!(self.background.phase, "scanning" | "limited")
+            && (matches!(self.background.phase, "scanning" | "limited")
+                || self.background.phase == "idle"
+                    && dependency_documents::available(Path::new(&self.root), Path::new(&path)))
             && p.get("projectPath").and_then(Value::as_str).is_none()
             && method == "navigation/definition"
         {
@@ -2898,6 +2949,7 @@ impl Workspace {
             } else {
                 self.request_definition_can_progress = false;
             }
+            self.attach_dependency_documents(&mut result);
         }
         result["projectContextId"] = json!(self.source_context(&path).map(|c| c.id.clone()));
         result["snapshot"] = json!(self.epoch);
@@ -6513,6 +6565,102 @@ mod integration_tests {
         assert_eq!(refs["completeness"], "exact", "{refs}");
         assert_eq!(refs["locations"].as_array().unwrap().len(), 3, "{refs}");
         drop(ws);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unprepared_external_type_offers_documentation_without_claiming_binding() {
+        let (root, ws) = fixture();
+        drop(ws);
+        let noise = root.join("noise");
+        fs::create_dir(&noise).unwrap();
+        for n in 0..700 {
+            fs::write(noise.join(format!("{n}.txt")), "noise").unwrap();
+        }
+        let packages = root.join("packages");
+        let library = packages.join("sdk/1.0/lib/net10.0");
+        fs::create_dir_all(&library).unwrap();
+        fs::create_dir_all(root.join("obj")).unwrap();
+        let source = "module Consumer\nopen Amazon.SimpleEmail\ntype EmailConfig = { SesConfig: AmazonSimpleEmailServiceConfig }\n";
+        fs::write(root.join("Main.fs"), source).unwrap();
+        fs::write(root.join("obj/project.assets.json"), json!({"version":3,"packageFolders":{packages.to_str().unwrap():{}},"libraries":{"SDK/1.0":{"type":"package","path":"sdk/1.0"}},"targets":{"net10.0":{"SDK/1.0":{"compile":{"lib/net10.0/SDK.dll":{}}}}}}).to_string()).unwrap();
+        let xml = library.join("SDK.xml");
+        let docs = "<doc>\n<members>\n<member name=\"T:Amazon.SimpleEmail.AmazonSimpleEmailServiceConfig\"><summary>SES configuration</summary></member>\n</members>\n</doc>\n";
+        fs::write(&xml, docs).unwrap();
+        let query = json!({"path":root.join("Main.fs"),"line":2,"character":32});
+        let expected = json!({"uri":uri(xml.to_str().unwrap()),"range":{"start":{"line":2,"character":35},"end":{"line":2,"character":65}}});
+        for _restart in 0..2 {
+            let mut ws = Workspace::open(&json!({"root":root})).unwrap();
+            ws.dispatch(
+                "document/open",
+                &json!({"path":root.join("Main.fs"),"version":1,"text":source}),
+            )
+            .unwrap();
+            let result = ws.dispatch("navigation/definition", &query).unwrap();
+            assert_eq!(
+                result["background"]["discoveryComplete"], false,
+                "The cold assertion must run before discovery completes: {result}"
+            );
+            assert_ne!(result["completeness"], "exact", "{result}");
+            assert_eq!(result["locations"], json!([]), "{result}");
+            assert_eq!(result["candidateCompleteness"], "incomplete", "{result}");
+            assert!(
+                result["candidates"].as_array().unwrap().contains(&expected),
+                "{result}"
+            );
+            for _ in 0..100 {
+                ws.background_step(cancellation::CancellationToken::new())
+                    .unwrap();
+                if !ws.background_pending() {
+                    break;
+                }
+            }
+            assert_eq!(ws.background.phase, "ready");
+            let ready = ws.dispatch("navigation/definition", &query).unwrap();
+            assert!(
+                ready["candidates"].as_array().unwrap().contains(&expected),
+                "{ready}"
+            );
+            let dirty = source.replace("AmazonSimpleEmailServiceConfig", "ChangedConfig");
+            ws.dispatch(
+                "document/change",
+                &json!({"path":root.join("Main.fs"),"version":2,"text":dirty}),
+            )
+            .unwrap();
+            let changed = ws.dispatch("navigation/definition", &query).unwrap();
+            assert!(
+                !changed["candidates"]
+                    .as_array()
+                    .is_some_and(|rows| rows.contains(&expected)),
+                "{changed}"
+            );
+            ws.dispatch(
+                "document/change",
+                &json!({"path":root.join("Main.fs"),"version":3,"text":source}),
+            )
+            .unwrap();
+            assert_eq!(fs::read_to_string(root.join("Main.fs")).unwrap(), source);
+            assert!(
+                result["candidateEvidence"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["location"] == expected
+                        && row["evidence"] == json!(["dependency-documentation"])),
+                "{result}"
+            );
+            // Revalidate from disk: removed documentation must withdraw the offer.
+            fs::write(&xml, "<doc><members/></doc>").unwrap();
+            let stale = ws.dispatch("navigation/definition", &query).unwrap();
+            assert!(
+                !stale["candidates"]
+                    .as_array()
+                    .is_some_and(|rows| rows.contains(&expected)),
+                "{stale}"
+            );
+            fs::write(&xml, docs).unwrap();
+            assert_eq!(ws.index.counters.helper_starts, 0);
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

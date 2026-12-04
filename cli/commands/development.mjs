@@ -94,6 +94,7 @@ export class TestCommand extends Command {
   static paths=[['test']];
   layer=Option.String();
   async execute(){
+    if (this.layer === 'dependency-documents') { await exec('cargo', ['test', '--workspace', '--locked', 'unprepared_external_type']); return; }
     if(this.layer==='prepared-editor-harness') { await exec('python3', ['extension/test/e2e/test_prepare_context.py']); return; }
     if(this.layer==='adapter-contract') { await npm('run','compile'); await exec('node',['--test','extension/test/adapterContract.test.cjs']); return; }
     if(this.layer==='installer') { await exec('node',['--test','scripts/isolated-install.test.mjs']); return; }
@@ -221,13 +222,22 @@ export class TestCommand extends Command {
       }
       return;
     }
-    if(this.layer==='e2e') {
+    if(this.layer==='e2e' || this.layer==='email-editor') {
       for (const key of ['FSHARP_E2E_CODE', 'FSHARP_E2E_VSIX', 'FSHARP_E2E_OUTPUT']) if (!process.env[key]) throw new Error(`${key} is required for the immutable packaged editor gate.`);
+      let manifest = process.env.FSHARP_E2E_MANIFEST || path.join(root, 'extension/test/e2e/manifest.json');
+      let env = process.env;
+      if(this.layer==='email-editor') {
+        for (const key of ['FSHARP_E2E_SOURCE_ROOT', 'FSHARP_EMAIL_XML']) if (!process.env[key]) throw new Error(`${key} is required for the pinned unprepared Email.fs editor regression.`);
+        if (process.env.FSHARP_E2E_PREPARE_CONTEXT || process.env.FSHARP_E2E_PREPARED_DESCRIPTOR) throw new Error('Email.fs regression must run without preparation.');
+        manifest = path.resolve(process.env.FSHARP_E2E_OUTPUT) + '.manifest.json';
+        await exec('python3', ['evaluation/cosmos_email_manifest.py', '--root', process.env.FSHARP_E2E_SOURCE_ROOT, '--xml', process.env.FSHARP_EMAIL_XML, '--output', manifest]);
+        env = {...process.env, FSHARP_E2E_ALLOW_UNSAVED_SOURCE: '1'};
+      }
       await exec('extension/test/with-display.sh', ['python3', 'extension/test/e2e/run.py',
         '--code', process.env.FSHARP_E2E_CODE, '--vsix', process.env.FSHARP_E2E_VSIX,
-        '--manifest', process.env.FSHARP_E2E_MANIFEST || path.join(root, 'extension/test/e2e/manifest.json'), '--output', process.env.FSHARP_E2E_OUTPUT,
+        '--manifest', manifest, '--output', process.env.FSHARP_E2E_OUTPUT,
         ...(process.env.FSHARP_E2E_PREPARE_CONTEXT ? ['--prepare-context', process.env.FSHARP_E2E_PREPARE_CONTEXT] : [])],
-        { timeout: process.env.FSHARP_E2E_PREPARE_CONTEXT ? 780000 : 240000 });
+        { env, timeout: process.env.FSHARP_E2E_PREPARE_CONTEXT ? 780000 : 240000 });
       return;
     }
     if(this.layer==='unit') return check();
